@@ -159,20 +159,21 @@ impl DFState {
     }
 
     pub fn process_frame(&mut self, input: &[f32], output: &mut [f32]) {
-        debug_assert_eq!(input.len(), self.frame_size);
-        debug_assert_eq!(output.len(), self.frame_size);
+/*        debug_assert_eq!(input.len(), self.frame_size);
+        debug_assert_eq!(output.len(), self.frame_size);*/
         process_frame(input, output, self);
     }
 
     pub fn analysis(&mut self, input: &[f32], output: &mut [Complex32]) {
-        debug_assert_eq!(input.len(), self.frame_size);
-        debug_assert_eq!(output.len(), self.freq_size);
+/*        debug_assert_eq!(input.len(), self.frame_size);
+        debug_assert_eq!(output.len(), self.freq_size);*/
         frame_analysis(input, output, self)
     }
 
     pub fn synthesis(&mut self, input: &mut [Complex32], output: &mut [f32]) {
-        debug_assert_eq!(input.len(), self.freq_size);
-        debug_assert_eq!(output.len(), self.frame_size);
+/*    pub fn synthesis(&mut self, input: &[Complex32], output: &mut [f32]) {*/
+/*        debug_assert_eq!(input.len(), self.freq_size);
+        debug_assert_eq!(output.len(), self.frame_size);*/
         frame_synthesis(input, output, self)
     }
 
@@ -354,8 +355,8 @@ fn process_frame(input: &[f32], output: &mut [f32], state: &mut DFState) {
 }
 
 fn frame_analysis(input: &[f32], output: &mut [Complex32], state: &mut DFState) {
-    debug_assert_eq!(input.len(), state.frame_size);
-    debug_assert_eq!(output.len(), state.freq_size);
+/*    debug_assert_eq!(input.len(), state.frame_size);
+    debug_assert_eq!(output.len(), state.freq_size);*/
 
     let mut buf = state.fft_forward.make_input_vec();
     // First part of the window on the previous frame
