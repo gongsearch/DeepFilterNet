@@ -640,10 +640,11 @@ impl DfPlugin {
             }
         }
 
-        // Drop output that piled up beyond the reserve (e.g. after the worker caught up on a
-        // backlog), so the latency does not grow.
-        let max_len =
-            sample_count.max(self.hop_size) + self.buffer_frames.saturating_sub(1) * self.hop_size;
+        // Drop output that piled up beyond the next block plus the reserve (e.g. after the worker
+        // caught up on a backlog), so the latency does not grow. One extra frame is kept since
+        // output arrives in whole frames; trimming below that would discard the reserve that
+        // absorbs a late frame, especially when the host block is smaller than a frame.
+        let max_len = sample_count + (self.buffer_frames + 1) * self.hop_size;
         for queue_channel in self.cleaned_audio_queue.iter_mut() {
             if queue_channel.len() > max_len {
                 queue_channel.drain(..queue_channel.len() - max_len);
