@@ -2,11 +2,11 @@ use std::cell::{RefCell, UnsafeCell};
 use std::rc::Rc;
 use std::thread_local;
 
-use ndarray_rand::rand::distributions::{
+use ndarray_rand::rand::distr::{
     uniform::{SampleUniform, Uniform},
     Distribution,
 };
-use ndarray_rand::rand::{Error as RandError, Rng, RngCore};
+use ndarray_rand::rand::{Rng, RngCore};
 use rand_xoshiro::rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use thiserror::Error;
@@ -47,9 +47,6 @@ impl RngCore for SeededRng {
     fn fill_bytes(&mut self, slice: &mut [u8]) {
         unsafe { (*self.rng.get()).fill_bytes(slice) }
     }
-    fn try_fill_bytes(&mut self, slice: &mut [u8]) -> std::result::Result<(), RandError> {
-        unsafe { (*self.rng.get()).try_fill_bytes(slice) }
-    }
 }
 
 pub fn thread_rng() -> Result<SeededRng> {
@@ -64,14 +61,14 @@ pub fn thread_rng() -> Result<SeededRng> {
 impl SeededRng {
     #[inline]
     pub fn log_uniform(&mut self, low: f32, high: f32) -> f32 {
-        self.gen_range(low.ln()..=high.ln()).exp()
+        self.random_range(low.ln()..=high.ln()).exp()
     }
     #[inline]
     pub fn uniform<T: SampleUniform + PartialOrd>(&mut self, low: T, high: T) -> T {
         if low >= high {
             low
         } else {
-            self.gen_range(low..high)
+            self.random_range(low..high)
         }
     }
     #[inline]
@@ -79,7 +76,7 @@ impl SeededRng {
         if low >= high {
             low
         } else {
-            self.gen_range(low..=high)
+            self.random_range(low..=high)
         }
     }
 }
@@ -90,7 +87,7 @@ where
 {
     let mut rng = thread_rng()?;
     let mut v = vec![T::default(); n];
-    let dist = Uniform::new_inclusive(low, high);
+    let dist = Uniform::new_inclusive(low, high).expect("invalid uniform range");
     for x in v.iter_mut() {
         *x = dist.sample(&mut rng);
     }

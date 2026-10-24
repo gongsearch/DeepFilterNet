@@ -180,7 +180,7 @@ fn get_worker_fn(
 
             // Logged here instead of in run(), at most once per second.
             dropped += dropped_frames.swap(0, Ordering::Relaxed);
-            if dropped > 0 && t_drop_log.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+            if dropped > 0 && t_drop_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 log::warn!(
                     "DF {} | Processing thread is overloaded! Dropped {} frames",
                     id,

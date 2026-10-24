@@ -16,15 +16,15 @@ cargo build --release -p deep-filter-ladspa                   # -> target/releas
 cargo run -p deep_filter --release --features=tract,bin,wav-utils,transforms --bin deep-filter -- \
     ./assets/noisy_snr0.wav -m ./models/DeepFilterNet3_onnx.tar.gz -o out -vvvv
 cargo test --all-features -p deep_filter                      # needs HDF5 headers (dataset feature)
-# libDF unit tests need at least these features; hdf5-static builds a bundled HDF5, needed when
-# the system HDF5 is too new for the pinned hdf5-sys (e.g. 2.x). Append <test_name> for one test.
-cargo test -p deep_filter --features transforms,wav-utils,dataset,logging,hdf5-static
+# libDF unit tests need at least these features (dataset needs HDF5 headers, or add
+# hdf5-static to build a bundled HDF5). Append <test_name> for one test.
+cargo test -p deep_filter --features transforms,wav-utils,dataset,logging
 cargo test -p deep-filter-ladspa                              # plugin tests (threads, no allocation in run())
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy -p deep_filter --tests --all-features -- -D warnings
 cargo +nightly run -p df-demo --features ui --bin df-demo --release   # Linux demo UI
 ```
-Most libDF code is feature-gated (`tract`, `transforms`, `dataset`, `bin`, `wav-utils`, `capi`, `wasm`, …; see `libDF/Cargo.toml`), so pass the features a module needs or it won't compile/test. MSRV is 1.70 (`clippy.toml`); rustfmt uses max width 100 and `group_imports = "StdExternalCrate"`.
+Most libDF code is feature-gated (`tract`, `transforms`, `dataset`, `bin`, `wav-utils`, `capi`, `wasm`, …; see `libDF/Cargo.toml`), so pass the features a module needs or it won't compile/test. MSRV is 1.85 (`clippy.toml`); rustfmt uses max width 100 and `group_imports = "StdExternalCrate"`.
 
 Python (see README for full setup):
 ```bash

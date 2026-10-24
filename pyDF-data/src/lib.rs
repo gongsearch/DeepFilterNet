@@ -15,7 +15,7 @@ use pyo3::exceptions::{PyRuntimeError, PyStopIteration, PyValueError};
 use pyo3::prelude::*;
 
 #[pymodule]
-fn libdfdata(_py: Python, m: &PyModule) -> PyResult<()> {
+fn libdfdata(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<_FdDataLoader>()?;
     Ok(())
 }
@@ -57,24 +57,49 @@ struct _FdDataLoader {
 // }
 
 type FdBatch<'py> = (
-    &'py PyArray4<Complex32>, // speech
-    &'py PyArray4<Complex32>, // noisy
-    &'py PyArray4<f32>,       // feat_erb
-    &'py PyArray4<Complex32>, // feat_spec
-    &'py PyArray1<usize>,     // lengths
-    &'py PyArray1<usize>,     // max_freq
-    &'py PyArray1<i8>,        // snr
-    &'py PyArray1<i8>,        // gain
-    &'py PyArray1<f32>,       // Timings until each sample and the overall batch was ready
-    &'py PyArray1<usize>,     // clean ids
+    Bound<'py, PyArray4<Complex32>>, // speech
+    Bound<'py, PyArray4<Complex32>>, // noisy
+    Bound<'py, PyArray4<f32>>,       // feat_erb
+    Bound<'py, PyArray4<Complex32>>, // feat_spec
+    Bound<'py, PyArray1<usize>>,     // lengths
+    Bound<'py, PyArray1<usize>>,     // max_freq
+    Bound<'py, PyArray1<i8>>,        // snr
+    Bound<'py, PyArray1<i8>>,        // gain
+    Bound<'py, PyArray1<f32>>,       // Timings until each sample and the overall batch was ready
+    Bound<'py, PyArray1<usize>>,     // clean ids
 );
 
 #[pymethods]
 impl _FdDataLoader {
     #[allow(clippy::too_many_arguments)]
     #[new]
+    #[pyo3(signature = (
+        ds_dir, config_path, sr, batch_size, fft_size,
+        batch_size_eval=None,
+        max_len_s=None,
+        hop_size=None,
+        nb_erb=None,
+        nb_spec=None,
+        norm_alpha=None,
+        num_threads=None,
+        prefetch=None,
+        p_reverb=None,
+        p_bw_ext=None,
+        p_clipping=None,
+        p_zeroing=None,
+        p_interfer_sp=None,
+        p_air_absorption=None,
+        drop_last=None,
+        overfit=None,
+        seed=None,
+        min_nb_erb_freqs=None,
+        global_sampling_factor=None,
+        snrs=None,
+        gains=None,
+        log_level=None,
+    ))]
     fn new(
-        py: Python,
+        py: Python<'_>,
         ds_dir: &str,
         config_path: &str,
         sr: usize,
@@ -223,7 +248,7 @@ impl _FdDataLoader {
         }
     }
 
-    fn get_batch<'py>(&'py mut self, py: Python<'py>) -> PyResult<FdBatch<'py>> {
+    fn get_batch<'py>(&mut self, py: Python<'py>) -> PyResult<FdBatch<'py>> {
         let t0 = Instant::now();
         if self.finished {
             return Err(PyStopIteration::new_err("Epoch finished"));

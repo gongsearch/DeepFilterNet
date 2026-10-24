@@ -25,7 +25,7 @@ use claxon;
 use hdf5::{types::VarLenUnicode, File};
 use ndarray::concatenate;
 use ndarray::{prelude::*, Slice};
-use ndarray_rand::rand::prelude::{IteratorRandom, SliceRandom};
+use ndarray_rand::rand::prelude::{IndexedRandom, IteratorRandom, SliceRandom};
 use rayon::prelude::*;
 use realfft::num_traits::Zero;
 use serde::{Deserialize, Serialize};
@@ -401,10 +401,10 @@ where
     pub downsample_freq: Option<usize>,
 }
 impl Sample<f32> {
-    fn get_speech_view(&self) -> Result<ArrayView2<f32>> {
+    fn get_speech_view(&self) -> Result<ArrayView2<'_, f32>> {
         Ok(self.speech.view().into_dimensionality()?)
     }
-    fn get_noisy_view(&self) -> Result<ArrayView2<f32>> {
+    fn get_noisy_view(&self) -> Result<ArrayView2<'_, f32>> {
         Ok(self.noisy.view().into_dimensionality()?)
     }
     fn dim(&self) -> usize {
@@ -412,10 +412,10 @@ impl Sample<f32> {
     }
 }
 impl Sample<Complex32> {
-    fn get_speech_view(&self) -> Result<ArrayView3<Complex32>> {
+    fn get_speech_view(&self) -> Result<ArrayView3<'_, Complex32>> {
         Ok(self.speech.view().into_dimensionality()?)
     }
-    fn get_noisy_view(&self) -> Result<ArrayView3<Complex32>> {
+    fn get_noisy_view(&self) -> Result<ArrayView3<'_, Complex32>> {
         Ok(self.noisy.view().into_dimensionality()?)
     }
     fn dim(&self) -> usize {
@@ -1462,8 +1462,9 @@ impl fmt::Display for DsType {
         write!(f, "{self:?}")
     }
 }
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub enum Codec {
+    #[default]
     PCM = 0,
     Vorbis = 1,
     FLAC = 2,
@@ -1471,11 +1472,6 @@ pub enum Codec {
 impl Default for &Codec {
     fn default() -> Self {
         &Codec::PCM
-    }
-}
-impl Default for Codec {
-    fn default() -> Self {
-        Codec::PCM
     }
 }
 #[derive(Debug)]
@@ -1704,7 +1700,7 @@ impl Hdf5Dataset {
             1 => {
                 // Return in channels first
                 let len = x.len_of(Axis(0));
-                x.into_shape((1, len))?
+                x.into_shape_with_order((1, len))?
             }
             2 => match ch_idx {
                 Some(-1) => {
@@ -2002,7 +1998,8 @@ fn combine_noises(
     // Adjust number of noise channels to clean channels
     for ns in noises.iter_mut() {
         while ns.len_of(Axis(0)) > ch {
-            ns.remove_index(Axis(0), rng.uniform(0, ns.len_of(Axis(0))))
+            let i = rng.uniform(0, ns.len_of(Axis(0)));
+            ns.remove_index(Axis(0), i)
         }
         while ns.len_of(Axis(0)) < ch {
             let r = rng.uniform(0, ns.len_of(Axis(0)));
@@ -2028,16 +2025,16 @@ fn combine_noises(
 ///
 /// * `clean` - A clean speech signal of shape `[C, N]`.
 /// * `clean_distorted` - An optional distorted speech signal of shape `[C, N]`. If provided, this signal
-///                  will be used for creating the noisy mixture. `clean` may be used as a training
-///                  target and usually contains no or less distortions. This can be used to learn
-///                  some dereverberation or declipping.
+///   will be used for creating the noisy mixture. `clean` may be used as a training
+///   target and usually contains no or less distortions. This can be used to learn
+///   some dereverberation or declipping.
 /// * `noise` - A noise signal of shape `[C, N]`. Will be modified in place.
 /// * `snr_db` - Signal to noise ratio in decibel used for mixing.
 /// * `gain_db` - Gain to apply to the clean signal in decibel before mixing.
 /// * `noise_resample`: Optional resample parameters which will be used to apply a low-pass via
-///                     resampling to the noise signal. This may be used to make sure a speech
-///                     signal with a lower sampling rate will also be mixed with noise having the
-///                     same sampling rate.
+///   resampling to the noise signal. This may be used to make sure a speech
+///   signal with a lower sampling rate will also be mixed with noise having the
+///   same sampling rate.
 ///
 /// Returns
 ///
@@ -2298,8 +2295,7 @@ mod tests {
         {
             // Write to disk for debugging
             let basen = &str::replace(key, "assets_", "../out/");
-            let filename =
-                &str::replace(basen, ".wav", &format!("_{}_{}_raw.wav", &r.start, &r.end));
+            let filename = &str::replace(basen, ".wav", &format!("_{}_{}_raw.wav", r.start, r.end));
             dbg!(hdf5.sample_len(key).unwrap());
             write_wav_arr2(filename, samples_raw.view(), hdf5.sr.unwrap() as u32).unwrap();
             let dsn =
@@ -2307,7 +2303,7 @@ mod tests {
             let filename = &str::replace(
                 basen,
                 ".wav",
-                &format!("_{}_{}_{}.wav", &r.start, &r.end, dsn),
+                &format!("_{}_{}_{}.wav", r.start, r.end, dsn),
             );
             dbg!(&filename);
             write_wav_arr2(filename, samples_raw.view(), hdf5.sr.unwrap() as u32).unwrap();
@@ -2321,8 +2317,8 @@ mod tests {
         seed_from_u64(0);
         let sr = 48_000;
         let n = sr;
-        let clean = arr1(rng_uniform(n, -0.1, 0.1)?.as_slice()).into_shape([1, n])?;
-        let noise = arr1(rng_uniform(n, -0.1, 0.1)?.as_slice()).into_shape([1, n])?;
+        let clean = arr1(rng_uniform(n, -0.1, 0.1)?.as_slice()).into_shape_with_order([1, n])?;
+        let noise = arr1(rng_uniform(n, -0.1, 0.1)?.as_slice()).into_shape_with_order([1, n])?;
         let gains = [-6., 0., 6.];
         let snrs = [-10., -5., 0., 5., 10., 20., 40.];
         let atol = 1e-4;

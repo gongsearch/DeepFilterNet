@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{bounded, unbounded, Receiver};
 use ndarray::prelude::*;
 use ndarray_rand::rand::prelude::SliceRandom;
 use rayon::{current_num_threads, prelude::*, ThreadPoolBuildError, ThreadPoolBuilder};
@@ -51,8 +50,8 @@ pub enum DfDataloaderError {
     NdarrayShapeError(#[from] ndarray::ShapeError),
 }
 
-impl<T> From<std::sync::mpsc::SendError<T>> for DfDataloaderError {
-    fn from(error: std::sync::mpsc::SendError<T>) -> Self {
+impl<T> From<crossbeam_channel::SendError<T>> for DfDataloaderError {
+    fn from(error: crossbeam_channel::SendError<T>) -> Self {
         DfDataloaderError::SendError(error.to_string())
     }
 }
@@ -246,7 +245,7 @@ impl DataLoader {
                 self.num_prefech, bs
             )
         }
-        let (out_sender, out_receiver) = sync_channel(self.num_prefech);
+        let (out_sender, out_receiver) = bounded(self.num_prefech);
         self.out_receiver = Some(out_receiver);
         let ds = self.get_ds_arc(split);
         let (in_sender, in_receiver) = unbounded();
