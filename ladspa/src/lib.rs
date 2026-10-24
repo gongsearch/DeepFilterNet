@@ -905,6 +905,7 @@ pub fn get_ladspa_descriptor(index: u64) -> Option<PluginDescriptor> {
 mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::{Cell, RefCell};
+    use std::sync::{Mutex, MutexGuard};
 
     use ladspa::PortData;
 
@@ -989,12 +990,24 @@ mod tests {
         (allocs, last)
     }
 
+    /// Tests count the process's threads, so they must not run concurrently.
+    fn serial() -> MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Number of live DF worker threads in this process.
     fn thread_count() -> usize {
-        std::fs::read_dir("/proc/self/task").unwrap().count()
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+            .filter(|comm| comm.trim_end() == "df-worker")
+            .count()
     }
 
     #[test]
     fn drop_joins_worker_thread() {
+        let _serial = serial();
         let before = thread_count();
         for index in [0, 1, 0, 1] {
             let desc = get_ladspa_descriptor(index).unwrap();
@@ -1012,6 +1025,7 @@ mod tests {
 
     #[test]
     fn run_does_not_allocate() {
+        let _serial = serial();
         let desc = get_ladspa_descriptor(0).unwrap();
         let mut plugin = get_new_df(1)(&desc, 48000);
         plugin.activate();
@@ -1023,6 +1037,7 @@ mod tests {
 
     #[test]
     fn unsupported_sample_rate_passes_audio_through() {
+        let _serial = serial();
         let before = thread_count();
         let desc = get_ladspa_descriptor(0).unwrap();
         let mut plugin = get_new_df(1)(&desc, 44100);
