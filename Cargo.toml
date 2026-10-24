@@ -25,3 +25,9 @@ debug = false
 lto = "fat"
 strip = true
 panic = "abort"
+
+# LADSPA plugin: like release-lto, but a panic in the worker thread must not abort the host
+# process (the plugin falls back to passing audio through instead).
+[profile.release-ladspa]
+inherits = "release-lto"
+panic = "unwind"

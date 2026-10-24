@@ -11,7 +11,7 @@ DeepFilterNet is a speech enhancement (noise suppression) framework for full-ban
 Rust (workspace root):
 ```bash
 cargo build -p deep_filter                                    # core lib (default features only)
-cargo build --profile release-lto -p deep-filter-ladspa       # LADSPA plugin (what ./compile.sh does)
+cargo build --profile release-ladspa -p deep-filter-ladspa    # LADSPA plugin, release-lto but panic=unwind (what ./compile.sh does)
 cargo build --release -p deep-filter-ladspa                   # -> target/release/libdeep_filter_ladspa.so
 cargo run -p deep_filter --release --features=tract,bin,wav-utils,transforms --bin deep-filter -- \
     ./assets/noisy_snr0.wav -m ./models/DeepFilterNet3_onnx.tar.gz -o out -vvvv
