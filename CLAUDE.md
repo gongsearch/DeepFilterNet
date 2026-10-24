@@ -16,7 +16,10 @@ cargo build --release -p deep-filter-ladspa                   # -> target/releas
 cargo run -p deep_filter --release --features=tract,bin,wav-utils,transforms --bin deep-filter -- \
     ./assets/noisy_snr0.wav -m ./models/DeepFilterNet3_onnx.tar.gz -o out -vvvv
 cargo test --all-features -p deep_filter                      # needs HDF5 headers (dataset feature)
-cargo test -p deep_filter --features transforms <test_name>   # single test, e.g. a transforms.rs test
+# libDF unit tests need at least these features; hdf5-static builds a bundled HDF5, needed when
+# the system HDF5 is too new for the pinned hdf5-sys (e.g. 2.x). Append <test_name> for one test.
+cargo test -p deep_filter --features transforms,wav-utils,dataset,logging,hdf5-static
+cargo test -p deep-filter-ladspa                              # plugin tests (threads, no allocation in run())
 cargo +nightly fmt --all -- --check
 cargo +nightly clippy -p deep_filter --tests --all-features -- -D warnings
 cargo +nightly run -p df-demo --features ui --bin df-demo --release   # Linux demo UI
