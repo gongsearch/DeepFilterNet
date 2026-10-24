@@ -14,7 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use df::tract::*;
-use ffi::{PluginInfo, PortInfo, PortKind, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MINIMUM};
+use ffi::{
+    PluginInfo, PortInfo, PortKind, HINT_DEFAULT_1, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MINIMUM,
+};
 use ndarray::{prelude::*, OwnedRepr};
 use uuid::Uuid;
 
@@ -49,7 +51,7 @@ const MAX_ERB_BUF_MAX: f32 = 35.;
 const MAX_DF_BUF_DEF: c_int = HINT_DEFAULT_MAXIMUM;
 const MAX_DF_BUF_MIN: f32 = -15.;
 const MAX_DF_BUF_MAX: f32 = 35.;
-const MIN_PROC_BUF_DEF: c_int = HINT_DEFAULT_MINIMUM;
+const MIN_PROC_BUF_DEF: c_int = HINT_DEFAULT_1;
 const MIN_PROC_BUF_MIN: f32 = 0.;
 const MIN_PROC_BUF_MAX: f32 = 10.;
 // SCHED_FIFO priority of the worker thread, below PipeWire's data loop (83-88).
@@ -67,15 +69,24 @@ struct DfPlugin {
     hop_size: usize,
     control_hist: DfControlHistory,
     frame_pool: Vec<AudioFrame>, // Recycled frames, so run() does not allocate
-    dropped_frames: Arc<AtomicUsize>, // Counted in run(), logged by the worker
+    counters: Arc<Counters>,     // Counted in run(), logged by the worker
+    buffer_frames: usize,        // Reserve frames in the output queue ('Min Processing Buffer')
     worker: Option<JoinHandle<()>>, // Joined on drop, before the host may unload the library
     passthrough: bool,           // No worker (unsupported sample rate or it died): copy input
     #[cfg(feature = "dbus")]
     _dbus: Option<(JoinHandle<()>, Arc<Event>)>, // dbus thread handle
 }
 
-// Zeros the output queue starts with, so the worker's first frames arrive in time.
-const PREFILL_FRAMES: usize = 2;
+/// Problems counted in run() (which must not log) and logged by the worker thread.
+#[derive(Default)]
+struct Counters {
+    dropped_frames: AtomicUsize, // Input frames dropped because the worker was behind
+    underruns: AtomicUsize,      // Output samples that were not ready in time
+}
+
+// Default reserve frames in the output queue. With a host block size of one hop, the output lags
+// the input by (1 + buffer frames) hops: one for processing, the rest absorb worker jitter.
+const BUFFER_FRAMES_DEF: usize = 1;
 // Capacity of the channels between run() and the worker, in frames.
 const CHANNEL_FRAMES: usize = 128;
 // Frames allocated up front; enough for host blocks of up to 8192 samples.
@@ -128,7 +139,7 @@ fn get_worker_fn(
     channels: usize,
     init_sender: SyncSender<(usize, usize)>,
     controls: ControlRecv,
-    dropped_frames: Arc<AtomicUsize>,
+    counters: Arc<Counters>,
     id: String,
 ) -> impl FnMut() + Send {
     move || {
@@ -142,7 +153,7 @@ fn get_worker_fn(
         let mut outframe = new_df_frame(&df);
 
         let t_audio_ms = df.hop_size as f32 / df.sr as f32 * 1000.;
-        let mut dropped = 0;
+        let (mut dropped, mut missing) = (0, 0);
         let mut t_drop_log: Option<Instant> = None;
 
         while let Ok(inframe) = raw_receiver.recv() {
@@ -179,14 +190,27 @@ fn get_worker_fn(
             }
 
             // Logged here instead of in run(), at most once per second.
-            dropped += dropped_frames.swap(0, Ordering::Relaxed);
-            if dropped > 0 && t_drop_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-                log::warn!(
-                    "DF {} | Processing thread is overloaded! Dropped {} frames",
-                    id,
-                    dropped
-                );
-                dropped = 0;
+            dropped += counters.dropped_frames.swap(0, Ordering::Relaxed);
+            missing += counters.underruns.swap(0, Ordering::Relaxed);
+            if (dropped > 0 || missing > 0)
+                && t_drop_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                if dropped > 0 {
+                    log::warn!(
+                        "DF {} | Processing thread is overloaded! Dropped {} frames",
+                        id,
+                        dropped
+                    );
+                }
+                if missing > 0 {
+                    log::warn!(
+                        "DF {} | Output underrun: {} samples were not ready in time \
+                         (consider raising 'Min Processing Buffer (frames)')",
+                        id,
+                        missing
+                    );
+                }
+                (dropped, missing) = (0, 0);
                 t_drop_log = Some(Instant::now());
             }
 
@@ -345,7 +369,7 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
         let (raw_tx, raw_rx) = sync_channel(CHANNEL_FRAMES);
         let (clean_tx, clean_rx) = sync_channel(CHANNEL_FRAMES);
         let (init_tx, init_rx) = sync_channel(1);
-        let dropped_frames = Arc::new(AtomicUsize::new(0));
+        let counters = Arc::new(Counters::default());
 
         let worker = thread::Builder::new()
             .name("df-worker".into())
@@ -355,7 +379,7 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
                 channels,
                 init_tx,
                 control_rx,
-                dropped_frames.clone(),
+                counters.clone(),
                 id.clone(),
             ))
             .expect("Failed to spawn DF worker thread");
@@ -370,7 +394,7 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
         );
         //        dbg!(&channels);
         let mut cleaned_audio_queue = VecDeque::with_capacity(QUEUE_CAPACITY);
-        cleaned_audio_queue.resize(hop_size * PREFILL_FRAMES, 0.);
+        cleaned_audio_queue.resize(hop_size * (1 + BUFFER_FRAMES_DEF), 0.);
         let mut frame_pool = Vec::with_capacity(2 * CHANNEL_FRAMES + POOL_INIT_FRAMES);
         for _ in 0..POOL_INIT_FRAMES {
             frame_pool.push(Array2::zeros((channels, hop_size)));
@@ -386,7 +410,8 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
             id,
             control_hist: hist,
             frame_pool,
-            dropped_frames,
+            counters,
+            buffer_frames: BUFFER_FRAMES_DEF,
             worker: Some(worker),
             passthrough: false,
             #[cfg(feature = "dbus")]
@@ -453,7 +478,7 @@ impl Default for DfControlHistory {
             min_thresh_db: -10.,
             max_erb_thresh_db: 30.,
             max_df_thresh_db: 20.,
-            min_buffer_frames: 0.,
+            min_buffer_frames: BUFFER_FRAMES_DEF as f32,
         }
     }
 }
@@ -490,7 +515,7 @@ impl DfPlugin {
         while self.cleaned_audio_receiver.try_recv().is_ok() {}
         for q in self.cleaned_audio_queue.iter_mut() {
             q.clear();
-            q.resize(self.hop_size * PREFILL_FRAMES, 0.);
+            q.resize(self.hop_size * (1 + self.buffer_frames), 0.);
         }
         #[cfg(feature = "dbus")]
         {
@@ -551,6 +576,9 @@ impl DfPlugin {
             let v = *p;
             if v != self.control_hist.get(&c) {
                 self.control_hist.set(&c, v);
+                if c == DfControl::MinBufferFrames {
+                    self.set_buffer_frames(v);
+                }
                 // Only fails if the worker is gone, which is handled below.
                 let _ = self.control_tx.send((c, v));
             }
@@ -580,7 +608,7 @@ impl DfPlugin {
             match self.raw_audio_sender.try_send(frame) {
                 Ok(()) => (),
                 Err(TrySendError::Full(frame)) => {
-                    self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    self.counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
                     self.recycle_frame(frame);
                 }
                 Err(TrySendError::Disconnected(_)) => {
@@ -600,6 +628,10 @@ impl DfPlugin {
             self.recycle_frame(frame);
         }
 
+        let missing = sample_count.saturating_sub(self.cleaned_audio_queue[0].len());
+        if missing > 0 {
+            self.counters.underruns.fetch_add(missing, Ordering::Relaxed);
+        }
         for (&port, queue_channel) in
             ports[ch..2 * ch].iter().zip(self.cleaned_audio_queue.iter_mut())
         {
@@ -608,7 +640,10 @@ impl DfPlugin {
             }
         }
 
-        let max_len = sample_count.max(self.hop_size);
+        // Drop output that piled up beyond the reserve (e.g. after the worker caught up on a
+        // backlog), so the latency does not grow.
+        let max_len =
+            sample_count.max(self.hop_size) + self.buffer_frames.saturating_sub(1) * self.hop_size;
         for queue_channel in self.cleaned_audio_queue.iter_mut() {
             if queue_channel.len() > max_len {
                 queue_channel.drain(..queue_channel.len() - max_len);
@@ -618,6 +653,21 @@ impl DfPlugin {
 }
 
 impl DfPlugin {
+    /// Changes the number of reserve frames in the output queue by adding silence or dropping
+    /// queued output. Called from run(); stays within the reserved queue capacity.
+    fn set_buffer_frames(&mut self, v: f32) {
+        let new = v.round().clamp(MIN_PROC_BUF_MIN, MIN_PROC_BUF_MAX) as usize;
+        let old = self.buffer_frames;
+        for q in self.cleaned_audio_queue.iter_mut() {
+            if new > old {
+                q.resize(q.len() + (new - old) * self.hop_size, 0.);
+            } else {
+                q.drain(..q.len().min((old - new) * self.hop_size));
+            }
+        }
+        self.buffer_frames = new;
+    }
+
     fn recycle_frame(&mut self, frame: AudioFrame) {
         // Never grow the pool here; dropping a surplus frame frees, but that only happens after
         // the pool already took up a full backlog.
@@ -966,6 +1016,45 @@ mod tests {
         assert_eq!(allocs, 0, "run() allocated memory");
         assert!(out.iter().any(|&x| x != 0.), "no processed audio came back");
         assert!(!plugin.passthrough);
+    }
+
+    /// Sends an impulse through the plugin in host blocks of one hop and returns after how many
+    /// samples it comes out.
+    fn impulse_latency(buffer_frames: f32) -> usize {
+        let mut plugin = new_df_plugin(1, 48000);
+        plugin.activate();
+        let hop = plugin.hop_size;
+        let mut input = vec![0f32; hop];
+        let mut output = vec![0f32; hop];
+        // Attenuation limit 0 dB: the worker returns its input unchanged, without delay.
+        let mut controls = [0f32, -15., 35., 35., buffer_frames, 0.];
+        let mut ports = vec![input.as_mut_ptr(), output.as_mut_ptr()];
+        ports.extend(controls.iter_mut().map(|c| c as *mut f32));
+        let (impulse_block, impulse_pos) = (5, 100);
+        let mut out_stream = Vec::new();
+        for i in 0..20 {
+            input.fill(0.);
+            if i == impulse_block {
+                input[impulse_pos] = 1.;
+            }
+            unsafe { plugin.run(hop, &ports) };
+            out_stream.extend_from_slice(&output);
+            thread::sleep(Duration::from_secs_f64(hop as f64 / 48000.));
+        }
+        let peak = out_stream.iter().position(|&x| x == 1.).expect("impulse did not come out");
+        peak - (impulse_block * hop + impulse_pos)
+    }
+
+    #[test]
+    fn latency_follows_buffer_frames() {
+        let _serial = serial();
+        for frames in [0, 1, 2] {
+            assert_eq!(
+                impulse_latency(frames as f32),
+                (1 + frames) * 480,
+                "buffer frames {frames}"
+            );
+        }
     }
 
     #[test]

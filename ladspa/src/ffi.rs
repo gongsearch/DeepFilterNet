@@ -22,6 +22,7 @@ pub const HINT_BOUNDED_BELOW: c_int = 0x1;
 pub const HINT_BOUNDED_ABOVE: c_int = 0x2;
 pub const HINT_DEFAULT_MINIMUM: c_int = 0x40;
 pub const HINT_DEFAULT_MAXIMUM: c_int = 0x140;
+pub const HINT_DEFAULT_1: c_int = 0x240;
 
 #[repr(C)]
 struct PortRangeHint {
