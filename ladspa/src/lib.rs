@@ -3,11 +3,12 @@ use std::fmt;
 use std::io::{self, Write};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{
+    atomic::{AtomicUsize, Ordering},
     mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
-    Once,
+    Arc, Once,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use df::tract::*;
 use ladspa::{DefaultValue, Plugin, PluginDescriptor, Port, PortConnection, PortDescriptor};
@@ -22,9 +23,7 @@ type ControlRecv = Receiver<(DfControl, f32)>;
 #[cfg(feature = "dbus")]
 use ::{
     event_listener::Event,
-    std::sync::Arc,
     std::thread::sleep,
-    std::time::Duration,
     zbus::{blocking::ConnectionBuilder, dbus_interface},
 };
 #[cfg(feature = "dbus")]
@@ -64,14 +63,22 @@ struct DfPlugin {
     channel_count: usize,
     hop_size: usize,
     control_hist: DfControlHistory,
+    frame_pool: Vec<AudioFrame>, // Recycled frames, so run() does not allocate
+    dropped_frames: Arc<AtomicUsize>, // Counted in run(), logged by the worker
     worker: Option<JoinHandle<()>>, // Joined on drop, before the host may unload the library
-    worker_failed: bool,
+    passthrough: bool,           // No worker (unsupported sample rate or it died): copy input
     #[cfg(feature = "dbus")]
     _dbus: Option<(JoinHandle<()>, Arc<Event>)>, // dbus thread handle
 }
 
 // Zeros the output queue starts with, so the worker's first frames arrive in time.
 const PREFILL_FRAMES: usize = 2;
+// Capacity of the channels between run() and the worker, in frames.
+const CHANNEL_FRAMES: usize = 128;
+// Frames allocated up front; enough for host blocks of up to 8192 samples.
+const POOL_INIT_FRAMES: usize = 32;
+// Samples per channel reserved for the audio queues (PipeWire's max. quantum is 8192).
+const QUEUE_CAPACITY: usize = 16384;
 
 const ID_MONO: u64 = 7843795;
 const ID_STEREO: u64 = 7843796;
@@ -121,6 +128,7 @@ fn get_worker_fn(
     channels: usize,
     init_sender: SyncSender<(usize, usize)>,
     controls: ControlRecv,
+    dropped_frames: Arc<AtomicUsize>,
     id: String,
 ) -> impl FnMut() + Send {
     move || {
@@ -134,6 +142,8 @@ fn get_worker_fn(
         let mut outframe = new_df_frame(&df);
 
         let t_audio_ms = df.hop_size as f32 / df.sr as f32 * 1000.;
+        let mut dropped = 0;
+        let mut t_drop_log: Option<Instant> = None;
 
         while let Ok(inframe) = raw_receiver.recv() {
             while let Ok((c, v)) = controls.try_recv() {
@@ -168,6 +178,18 @@ fn get_worker_fn(
                 break;
             }
 
+            // Logged here instead of in run(), at most once per second.
+            dropped += dropped_frames.swap(0, Ordering::Relaxed);
+            if dropped > 0 && t_drop_log.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+                log::warn!(
+                    "DF {} | Processing thread is overloaded! Dropped {} frames",
+                    id,
+                    dropped
+                );
+                dropped = 0;
+                t_drop_log = Some(Instant::now());
+            }
+
             outframe = inframe;
         }
 
@@ -182,7 +204,12 @@ fn set_realtime_priority(id: &str) {
         Ok(s) => match s.parse::<i32>() {
             Ok(p) => p,
             Err(_) => {
-                log::warn!("DF {} | Invalid DF_RT_PRIO '{}', using {}", id, s, RT_PRIO_DEF);
+                log::warn!(
+                    "DF {} | Invalid DF_RT_PRIO '{}', using {}",
+                    id,
+                    s,
+                    RT_PRIO_DEF
+                );
                 RT_PRIO_DEF
             }
         },
@@ -192,16 +219,27 @@ fn set_realtime_priority(id: &str) {
         log::info!("DF {} | Realtime scheduling disabled", id);
         return;
     }
-    let param = libc::sched_param { sched_priority: prio };
-    let ret = unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) };
+    let param = libc::sched_param {
+        sched_priority: prio,
+    };
+    let ret =
+        unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) };
     if ret == 0 {
-        log::info!("DF {} | Worker thread running with SCHED_FIFO priority {}", id, prio);
+        log::info!(
+            "DF {} | Worker thread running with SCHED_FIFO priority {}",
+            id,
+            prio
+        );
         return;
     }
     let err = io::Error::from_raw_os_error(ret);
     #[cfg(feature = "rtkit")]
     {
-        log::info!("DF {} | Could not set SCHED_FIFO directly ({}), trying RTKit", id, err);
+        log::info!(
+            "DF {} | Could not set SCHED_FIFO directly ({}), trying RTKit",
+            id,
+            err
+        );
         match rtkit_make_realtime(id, prio) {
             Ok(p) => log::info!(
                 "DF {} | Worker thread running with SCHED_FIFO priority {} via RTKit",
@@ -243,7 +281,10 @@ fn rtkit_make_realtime(id: &str, prio: i32) -> Result<i32, Box<dyn std::error::E
     let rttime_max: i64 = rtkit.get_property("RTTimeUSecMax")?;
     let prio = prio.min(max_prio - 1).max(1);
 
-    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
     if unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut rl) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -254,7 +295,11 @@ fn rtkit_make_realtime(id: &str, prio: i32) -> Result<i32, Box<dyn std::error::E
         if unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &rl) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
-        log::info!("DF {} | Lowered RLIMIT_RTTIME to {} us for RTKit", id, rttime_max);
+        log::info!(
+            "DF {} | Lowered RLIMIT_RTTIME to {} us for RTKit",
+            id,
+            rttime_max
+        );
     }
 
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
@@ -297,27 +342,42 @@ fn get_new_df(channels: usize) -> impl Fn(&PluginDescriptor, u64) -> DfPlugin {
 
         let (control_tx, control_rx) = channel();
 
-        let (raw_tx, raw_rx) = sync_channel(128);
-        let (clean_tx, clean_rx) = sync_channel(128);
+        let (raw_tx, raw_rx) = sync_channel(CHANNEL_FRAMES);
+        let (clean_tx, clean_rx) = sync_channel(CHANNEL_FRAMES);
         let (init_tx, init_rx) = sync_channel(1);
+        let dropped_frames = Arc::new(AtomicUsize::new(0));
 
         let worker = thread::Builder::new()
             .name("df-worker".into())
-            .spawn(get_worker_fn(raw_rx, clean_tx, channels, init_tx, control_rx, id.clone()))
+            .spawn(get_worker_fn(
+                raw_rx,
+                clean_tx,
+                channels,
+                init_tx,
+                control_rx,
+                dropped_frames.clone(),
+                id.clone(),
+            ))
             .expect("Failed to spawn DF worker thread");
-        let (m_sr, hop_size) =
-            init_rx.recv().expect("Could not initialize DeepFilter runtime in worker thread");
-        assert_eq!(m_sr as u64, sample_rate, "Unsupported sample rate");
+        let (m_sr, hop_size) = init_rx
+            .recv()
+            .expect("Could not initialize DeepFilter runtime in worker thread");
         let hist = DfControlHistory::default();
         log::info!(
             "DF {} | Initialized plugin in {:.1}ms",
             &id,
             t0.elapsed().as_secs_f32() * 1000.
         );
-//        dbg!(&channels);
-        DfPlugin {
-            raw_audio_queue: vec![VecDeque::new(); channels],
-            cleaned_audio_queue: vec![VecDeque::from(vec![0.0; hop_size * PREFILL_FRAMES]); channels],
+        //        dbg!(&channels);
+        let mut cleaned_audio_queue = VecDeque::with_capacity(QUEUE_CAPACITY);
+        cleaned_audio_queue.resize(hop_size * PREFILL_FRAMES, 0.);
+        let mut frame_pool = Vec::with_capacity(2 * CHANNEL_FRAMES + POOL_INIT_FRAMES);
+        for _ in 0..POOL_INIT_FRAMES {
+            frame_pool.push(Array2::zeros((channels, hop_size)));
+        }
+        let mut plugin = DfPlugin {
+            raw_audio_queue: vec![VecDeque::with_capacity(QUEUE_CAPACITY); channels],
+            cleaned_audio_queue: vec![cleaned_audio_queue; channels],
             raw_audio_sender: raw_tx,
             cleaned_audio_receiver: clean_rx,
             control_tx,
@@ -325,11 +385,24 @@ fn get_new_df(channels: usize) -> impl Fn(&PluginDescriptor, u64) -> DfPlugin {
             hop_size,
             id,
             control_hist: hist,
+            frame_pool,
+            dropped_frames,
             worker: Some(worker),
-            worker_failed: false,
+            passthrough: false,
             #[cfg(feature = "dbus")]
             _dbus: None,
+        };
+        if m_sr as u64 != sample_rate {
+            log::error!(
+                "DF {} | Unsupported sample rate {} Hz (model needs {} Hz), passing audio through",
+                plugin.id,
+                sample_rate,
+                m_sr
+            );
+            plugin.stop_worker();
+            plugin.passthrough = true;
         }
+        plugin
     }
 }
 
@@ -470,54 +543,55 @@ impl Plugin for DfPlugin {
     }
 
     fn run<'a>(&mut self, sample_count: usize, ports: &[&'a PortConnection<'a>]) {
-        let mut i = 0;
-        let mut input_ports = Vec::with_capacity(self.channel_count);
-        let mut output_ports = Vec::with_capacity(self.channel_count);
-        for _ in 0..self.channel_count {
-            input_ports.push(ports[i].unwrap_audio());
-            i += 1;
-        }
-        for _ in 0..self.channel_count {
-            output_ports.push(ports[i].unwrap_audio_mut());
-            i += 1;
-        }
-        for p in ports[i..].iter() {
+        // Runs on the host's audio thread: no allocation, blocking or logging in the normal path.
+        let ch = self.channel_count;
+        for p in ports[2 * ch..].iter() {
             let &v = p.unwrap_control();
             let c = DfControl::from_port_name(p.port.name);
             if v != self.control_hist.get(&c) {
                 self.control_hist.set(&c, v);
-                // Only fails if the worker is gone, which is reported below.
+                // Only fails if the worker is gone, which is handled below.
                 let _ = self.control_tx.send((c, v));
             }
         }
 
-        for (port_buffer, queue_buffer) in input_ports.iter().zip(self.raw_audio_queue.iter_mut()) {
-// Sven 22.10.2026:
-//            assert_eq!(port_buffer.len(), sample_count);
-            for &i in port_buffer.iter() {
-                queue_buffer.push_back(i);
+        if self.passthrough {
+            for (i, o) in ports[..ch].iter().zip(&ports[ch..2 * ch]) {
+                let i = i.unwrap_audio();
+                let mut o = o.unwrap_audio_mut();
+                // The host may connect input and output to the same buffer.
+                if i.as_ptr() != o.as_ptr() {
+                    let n = i.len().min(o.len());
+                    o[..n].copy_from_slice(&i[..n]);
+                }
             }
+            return;
+        }
+
+        for (port, queue) in ports[..ch].iter().zip(self.raw_audio_queue.iter_mut()) {
+            queue.extend(port.unwrap_audio().iter());
         }
 
         while self.raw_audio_queue[0].len() >= self.hop_size {
-            let mut frame = Array2::zeros((self.channel_count, self.hop_size));
+            let mut frame =
+                self.frame_pool.pop().unwrap_or_else(|| Array2::zeros((ch, self.hop_size)));
             for (mut frame_channel, queue_channel) in
                 frame.outer_iter_mut().zip(self.raw_audio_queue.iter_mut())
             {
-                for i in frame_channel.iter_mut() {
-                    *i = queue_channel.pop_front().unwrap();
+                for (i, s) in frame_channel.iter_mut().zip(queue_channel.drain(..self.hop_size)) {
+                    *i = s;
                 }
             }
             match self.raw_audio_sender.try_send(frame) {
                 Ok(()) => (),
-                Err(TrySendError::Full(_)) => {
-                    log::warn!("DF {} | Processing thread is overloaded! Dropping frame", self.id)
+                Err(TrySendError::Full(frame)) => {
+                    self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    self.recycle_frame(frame);
                 }
                 Err(TrySendError::Disconnected(_)) => {
-                    if !self.worker_failed {
-                        log::error!("DF {} | Worker thread died, output is silent", self.id);
-                        self.worker_failed = true;
-                    }
+                    log::error!("DF {} | Worker thread died, passing audio through", self.id);
+                    self.passthrough = true;
+                    return;
                 }
             }
         }
@@ -526,24 +600,51 @@ impl Plugin for DfPlugin {
             for (frame_channel, queue_channel) in
                 frame.outer_iter().zip(self.cleaned_audio_queue.iter_mut())
             {
-                for &o in frame_channel.iter() {
-                    queue_channel.push_back(o);
-                }
+                queue_channel.extend(frame_channel.iter());
             }
+            self.recycle_frame(frame);
         }
 
-        for (queue_channel, port_channel) in
-            self.cleaned_audio_queue.iter_mut().zip(output_ports.iter_mut())
+        for (port, queue_channel) in
+            ports[ch..2 * ch].iter().zip(self.cleaned_audio_queue.iter_mut())
         {
-            assert_eq!(port_channel.len(), sample_count);
-            for o in port_channel.iter_mut() {
+            for o in port.unwrap_audio_mut().iter_mut() {
                 *o = queue_channel.pop_front().unwrap_or_default();
             }
         }
 
-        while self.cleaned_audio_queue[0].len() > sample_count.max(self.hop_size) {
-            for channel in self.cleaned_audio_queue.iter_mut() {
-                channel.pop_front().unwrap();
+        let max_len = sample_count.max(self.hop_size);
+        for queue_channel in self.cleaned_audio_queue.iter_mut() {
+            if queue_channel.len() > max_len {
+                queue_channel.drain(..queue_channel.len() - max_len);
+            }
+        }
+    }
+}
+
+impl DfPlugin {
+    fn recycle_frame(&mut self, frame: AudioFrame) {
+        // Never grow the pool here; dropping a surplus frame frees, but that only happens after
+        // the pool already took up a full backlog.
+        if self.frame_pool.len() < self.frame_pool.capacity() {
+            self.frame_pool.push(frame);
+        }
+    }
+
+    /// Disconnect both channels so the worker leaves its loop (also if it is blocked sending a
+    /// frame), then wait for it: its code must not run anymore once the host unloads us.
+    fn stop_worker(&mut self) {
+        drop(std::mem::replace(
+            &mut self.raw_audio_sender,
+            sync_channel(0).0,
+        ));
+        drop(std::mem::replace(
+            &mut self.cleaned_audio_receiver,
+            sync_channel(0).1,
+        ));
+        if let Some(h) = self.worker.take() {
+            if h.join().is_err() {
+                log::error!("DF {} | Worker thread panicked", self.id);
             }
         }
     }
@@ -551,15 +652,7 @@ impl Plugin for DfPlugin {
 
 impl Drop for DfPlugin {
     fn drop(&mut self) {
-        // Disconnect both channels so the worker leaves its loop (also if it is blocked sending a
-        // frame), then wait for it: its code must not run anymore once the host unloads us.
-        drop(std::mem::replace(&mut self.raw_audio_sender, sync_channel(0).0));
-        drop(std::mem::replace(&mut self.cleaned_audio_receiver, sync_channel(0).1));
-        if let Some(h) = self.worker.take() {
-            if h.join().is_err() {
-                log::error!("DF {} | Worker thread panicked", self.id);
-            }
-        }
+        self.stop_worker();
     }
 }
 
@@ -810,7 +903,91 @@ pub fn get_ladspa_descriptor(index: u64) -> Option<PluginDescriptor> {
 
 #[cfg(test)]
 mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::{Cell, RefCell};
+
+    use ladspa::PortData;
+
     use super::*;
+
+    /// Counts allocations per thread, to check that run() does not allocate.
+    struct CountingAlloc;
+    thread_local! {
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_alloc() {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+    }
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count_alloc();
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count_alloc();
+            System.realloc(ptr, layout, new_size)
+        }
+    }
+    #[global_allocator]
+    static ALLOC: CountingAlloc = CountingAlloc;
+
+    /// Connects mono ports like a host would and calls run() `cycles` times with `block`
+    /// samples, at real-time pace. Returns the allocations during the last `measure` cycles and
+    /// the last output block.
+    fn run_mono(
+        plugin: &mut DfPlugin,
+        block: usize,
+        cycles: usize,
+        measure: usize,
+    ) -> (usize, Vec<f32>) {
+        let desc = get_ladspa_descriptor(0).unwrap();
+        let mut seed = 1u32;
+        let input: Vec<f32> = (0..block)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+            })
+            .collect();
+        let mut output = vec![0f32; block];
+        // Attenuation limit 0 dB: the worker returns its input unchanged.
+        let controls: Vec<f32> = vec![0., -15., 35., 35., 0., 0.];
+        let out_cell = RefCell::new(&mut output[..]);
+        let mut conns = vec![
+            PortConnection {
+                port: desc.ports[0],
+                data: PortData::AudioInput(&input),
+            },
+            PortConnection {
+                port: desc.ports[1],
+                data: PortData::AudioOutput(out_cell),
+            },
+        ];
+        for (port, v) in desc.ports[2..].iter().zip(&controls) {
+            conns.push(PortConnection {
+                port: *port,
+                data: PortData::ControlInput(v),
+            });
+        }
+        let ports: Vec<&PortConnection> = conns.iter().collect();
+        let t_block = Duration::from_secs_f64(block as f64 / 48000.);
+        let mut allocs = 0;
+        for i in 0..cycles {
+            let before = ALLOCS.with(|c| c.get());
+            plugin.run(block, &ports);
+            if i >= cycles - measure {
+                allocs += ALLOCS.with(|c| c.get()) - before;
+            }
+            thread::sleep(t_block);
+        }
+        let last = match &conns[1].data {
+            PortData::AudioOutput(o) => o.borrow().to_vec(),
+            _ => unreachable!(),
+        };
+        (allocs, last)
+    }
 
     fn thread_count() -> usize {
         std::fs::read_dir("/proc/self/task").unwrap().count()
@@ -825,7 +1002,40 @@ mod tests {
             plugin.activate();
             plugin.deactivate();
             drop(plugin);
-            assert_eq!(thread_count(), before, "worker thread still running after drop");
+            assert_eq!(
+                thread_count(),
+                before,
+                "worker thread still running after drop"
+            );
         }
+    }
+
+    #[test]
+    fn run_does_not_allocate() {
+        let desc = get_ladspa_descriptor(0).unwrap();
+        let mut plugin = get_new_df(1)(&desc, 48000);
+        plugin.activate();
+        let (allocs, out) = run_mono(&mut plugin, 1024, 100, 50);
+        assert_eq!(allocs, 0, "run() allocated memory");
+        assert!(out.iter().any(|&x| x != 0.), "no processed audio came back");
+        assert!(!plugin.passthrough);
+    }
+
+    #[test]
+    fn unsupported_sample_rate_passes_audio_through() {
+        let before = thread_count();
+        let desc = get_ladspa_descriptor(0).unwrap();
+        let mut plugin = get_new_df(1)(&desc, 44100);
+        assert!(plugin.passthrough);
+        assert_eq!(thread_count(), before, "worker thread still running");
+        plugin.activate();
+        let (allocs, out) = run_mono(&mut plugin, 256, 3, 3);
+        assert_eq!(allocs, 0);
+        let mut seed = 1u32;
+        let first = {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        assert_eq!(out[0], first, "input was not passed through");
     }
 }
