@@ -10,8 +10,9 @@ crate-type = ["cdylib"]
 
 [features]
 dbus = ["dep:zbus", "dep:event-listener"]
+rtkit = ["dep:zbus"] # Fall back to RTKit if the worker thread can't get SCHED_FIFO directly
 default-model-ll = ["deep_filter/default-model-ll"]
-default = ["default-model-ll"]
+default = ["default-model-ll", "rtkit"]
 
 [dependencies]
 deep_filter = { path = "../libDF", default-features = false, features = [
@@ -26,3 +27,6 @@ uuid = { version = "1.2.1", features = ["v4", "fast-rng"] }
 log = { version = "0.4", features = ["std"] }
 zbus = { version = "3.6", optional = true }
 event-listener = { version = "2.5", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

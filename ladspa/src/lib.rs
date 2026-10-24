@@ -2,13 +2,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Weak;
 use std::sync::{
-    mpsc::{sync_channel, Receiver, SyncSender},
-    Arc, Mutex, Once,
+    mpsc::{sync_channel, Receiver, SyncSender}, Once,
 };
-use std::thread::{self, sleep, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread::{self};
+use std::time::Instant;
 
 use df::tract::*;
 use ladspa::{DefaultValue, Plugin, PluginDescriptor, Port, PortConnection, PortDescriptor};
@@ -23,6 +21,9 @@ type ControlRecv = Receiver<(DfControl, f32)>;
 #[cfg(feature = "dbus")]
 use ::{
     event_listener::Event,
+    std::sync::Arc,
+    std::thread::{sleep, JoinHandle},
+    std::time::Duration,
     zbus::{blocking::ConnectionBuilder, dbus_interface},
 };
 #[cfg(feature = "dbus")]
@@ -48,6 +49,9 @@ const MAX_DF_BUF_MAX: f32 = 35.;
 const MIN_PROC_BUF_DEF: DefaultValue = DefaultValue::Minimum;
 const MIN_PROC_BUF_MIN: f32 = 0.;
 const MIN_PROC_BUF_MAX: f32 = 10.;
+// SCHED_FIFO priority of the worker thread, below PipeWire's data loop (83-88).
+// Override with DF_RT_PRIO; 0 keeps normal scheduling.
+const RT_PRIO_DEF: i32 = 80;
 
 struct DfPlugin {
     raw_audio_queue: Vec<VecDeque<f32>>,
@@ -113,6 +117,7 @@ fn get_worker_fn(
     id: String,
 ) -> impl FnMut() + Send {
     move || {
+        set_realtime_priority(&id);
         let (mut df, _, _) = init_df(channels);
 
         let mut outframe = new_df_frame(&df);
@@ -159,6 +164,96 @@ fn get_worker_fn(
     }
 }
 
+/// Switch the calling thread to SCHED_FIFO so it is not preempted by normal desktop load.
+#[cfg(target_os = "linux")]
+fn set_realtime_priority(id: &str) {
+    let prio = match std::env::var("DF_RT_PRIO") {
+        Ok(s) => match s.parse::<i32>() {
+            Ok(p) => p,
+            Err(_) => {
+                log::warn!("DF {} | Invalid DF_RT_PRIO '{}', using {}", id, s, RT_PRIO_DEF);
+                RT_PRIO_DEF
+            }
+        },
+        Err(_) => RT_PRIO_DEF,
+    };
+    if prio <= 0 {
+        log::info!("DF {} | Realtime scheduling disabled", id);
+        return;
+    }
+    let param = libc::sched_param { sched_priority: prio };
+    let ret = unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) };
+    if ret == 0 {
+        log::info!("DF {} | Worker thread running with SCHED_FIFO priority {}", id, prio);
+        return;
+    }
+    let err = io::Error::from_raw_os_error(ret);
+    #[cfg(feature = "rtkit")]
+    {
+        log::info!("DF {} | Could not set SCHED_FIFO directly ({}), trying RTKit", id, err);
+        match rtkit_make_realtime(id, prio) {
+            Ok(p) => log::info!(
+                "DF {} | Worker thread running with SCHED_FIFO priority {} via RTKit",
+                id,
+                p
+            ),
+            Err(e) => log::warn!(
+                "DF {} | Could not get realtime priority for worker thread: {}; RTKit: {}",
+                id,
+                err,
+                e
+            ),
+        }
+    }
+    #[cfg(not(feature = "rtkit"))]
+    log::warn!(
+        "DF {} | Could not set SCHED_FIFO priority {} for worker thread: {}",
+        id,
+        prio,
+        err
+    );
+}
+
+/// Ask RTKit to make the calling thread SCHED_FIFO. Returns the granted priority.
+///
+/// RTKit only serves processes whose RLIMIT_RTTIME hard limit is at most its RTTimeUSecMax, so the
+/// limit is lowered for the whole host process if needed (as PipeWire's module-rt does). The
+/// priority is capped one below RTKit's maximum to stay below the host's audio thread.
+#[cfg(all(target_os = "linux", feature = "rtkit"))]
+fn rtkit_make_realtime(id: &str, prio: i32) -> Result<i32, Box<dyn std::error::Error>> {
+    let con = zbus::blocking::Connection::system()?;
+    let rtkit = zbus::blocking::Proxy::new(
+        &con,
+        "org.freedesktop.RealtimeKit1",
+        "/org/freedesktop/RealtimeKit1",
+        "org.freedesktop.RealtimeKit1",
+    )?;
+    let max_prio: i32 = rtkit.get_property("MaxRealtimePriority")?;
+    let rttime_max: i64 = rtkit.get_property("RTTimeUSecMax")?;
+    let prio = prio.min(max_prio - 1).max(1);
+
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut rl) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let rttime_max = rttime_max as libc::rlim_t;
+    if rl.rlim_max > rttime_max {
+        rl.rlim_max = rttime_max;
+        rl.rlim_cur = rl.rlim_cur.min(rttime_max);
+        if unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &rl) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        log::info!("DF {} | Lowered RLIMIT_RTTIME to {} us for RTKit", id, rttime_max);
+    }
+
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+    rtkit.call::<_, _, ()>("MakeThreadRealtime", &(tid, prio as u32))?;
+    Ok(prio)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_realtime_priority(_id: &str) {}
+
 /// Initialize DF model and returns sample rate and frame size
 fn init_df(channels: usize) -> (DfTract, usize, usize) {
     let df_params = DfParams::default();
@@ -197,20 +292,17 @@ fn get_new_df(channels: usize) -> impl Fn(&PluginDescriptor, u64) -> DfPlugin {
         let (raw_tx, raw_rx) = sync_channel(128);
         let (clean_tx, clean_rx) = sync_channel(128);
 
-        thread::spawn(get_worker_fn(
-            raw_rx,
-            clean_tx,
-            channels,
-            control_rx,
-            id.clone(),
-        ));
+        thread::Builder::new()
+            .name("df-worker".into())
+            .spawn(get_worker_fn(raw_rx, clean_tx, channels, control_rx, id.clone()))
+            .expect("Failed to spawn DF worker thread");
         let hist = DfControlHistory::default();
         log::info!(
             "DF {} | Initialized plugin in {:.1}ms",
             &id,
             t0.elapsed().as_secs_f32() * 1000.
         );
-        dbg!(&channels);
+//        dbg!(&channels);
         DfPlugin {
             raw_audio_queue: vec![VecDeque::new(); channels],
             cleaned_audio_queue: vec![VecDeque::from(vec![0.0; hop_size * 2]); channels],
@@ -337,14 +429,17 @@ impl Plugin for DfPlugin {
             if let Some((handle, done)) = self._dbus.take() {
                 done.notify(1);
                 for _ in 0..20 {
-                    sleep(Duration::from_millis(5));
                     if handle.is_finished() {
-                        match handle.join() {
-                            Ok(_) => log::debug!("{} | dbus thread joined", self.id),
-                            Err(e) => log::error!("{} | dbus thread error: {:?}", self.id, e),
-                        }
                         break;
                     }
+                    sleep(Duration::from_millis(5));
+                }
+                if handle.is_finished() {
+                    match handle.join() {
+                        Ok(_) => log::debug!("{} | dbus thread joined", self.id),
+                        Err(e) => log::error!("{} | dbus thread error: {:?}", self.id, e),
+                    }
+                } else {
                     log::error!("{} | Joining dbus thread timed out.", self.id);
                 }
             }
@@ -380,7 +475,8 @@ impl Plugin for DfPlugin {
         }
 
         for (port_buffer, queue_buffer) in input_ports.iter().zip(self.raw_audio_queue.iter_mut()) {
-            assert_eq!(port_buffer.len(), sample_count);
+// Sven 22.10.2026:
+//            assert_eq!(port_buffer.len(), sample_count);
             for &i in port_buffer.iter() {
                 queue_buffer.push_back(i);
             }
@@ -395,13 +491,13 @@ impl Plugin for DfPlugin {
                     *i = queue_channel.pop_front().unwrap();
                 }
             }
-            if let Err(e) = self.raw_audio_sender.try_send(frame) {
+            if self.raw_audio_sender.try_send(frame).is_err() {
                 log::warn!(
                     "DF {} | Processing thread is overloaded! Dropping frame",
                     self.id,
                 );
-                dbg!(&e);
-                dbg!(self.hop_size);
+/*                dbg!(&e);
+                dbg!(self.hop_size);*/
             }
         }
 

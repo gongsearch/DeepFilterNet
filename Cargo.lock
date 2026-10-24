@@ -1105,6 +1105,7 @@ dependencies = [
  "env_logger 0.10.2",
  "event-listener 2.5.3",
  "ladspa",
+ "libc",
  "log",
  "ndarray",
  "uuid",
