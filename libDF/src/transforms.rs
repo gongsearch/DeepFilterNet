@@ -1,7 +1,6 @@
-use std::mem::MaybeUninit;
-
+use audioadapter_buffers::direct::SequentialSlice;
 use ndarray::{prelude::*, Slice};
-use rubato::{FftFixedInOut, Resampler};
+use rubato::{Fft, FixedSync, Resampler};
 use thiserror::Error;
 
 use crate::*;
@@ -16,6 +15,8 @@ pub enum TransformError {
     NdarrayShapeError(#[from] ndarray::ShapeError),
     #[error("Resample Error")]
     ResampleError(#[from] rubato::ResampleError),
+    #[error("Resample buffer size error")]
+    ResampleBufferError(#[from] audioadapter_buffers::SizeError),
 }
 
 pub(crate) fn biquad_norm_inplace<'a, I>(xs: I, mem: &mut [f32; 2], b: &[f32; 2], a: &[f32; 2])
@@ -372,7 +373,8 @@ pub(crate) fn low_pass_resample(
     x.slice_axis_inplace(Axis(1), Slice::from(0..orig_len));
     Ok(x)
 }
-/// Resample using a synchronous resample from rubato
+/// Resample using a synchronous resample from rubato. The output is delay compensated and has
+/// `ceil(len * new_sr / sr)` samples.
 pub fn resample(
     x: ArrayView2<f32>,
     sr: usize,
@@ -383,55 +385,16 @@ pub fn resample(
     let len = x.len_of(Axis(1));
     let out_len = (len as f32 * new_sr as f32 / sr as f32).ceil() as usize;
     let chunk_size = chunk_size.unwrap_or(2048);
-    let mut resampler = FftFixedInOut::<f32>::new(sr, new_sr, chunk_size, channels)
+    let mut resampler = Fft::<f32>::new(sr, new_sr, chunk_size, 1, channels, FixedSync::Both)
         .expect("Could not initialize resampler");
-    let chunk_size = resampler.input_frames_max();
-    // One extra to get the remaining resampler state buffer
-    let num_chunks = (len as f32 / chunk_size as f32).ceil() as usize + 1;
-    let chunk_size_out = resampler.output_frames_max();
-    let mut out = Array2::uninit((channels, chunk_size_out * num_chunks));
-    let mut inbuf = resampler.input_buffer_allocate(true);
-    let mut outbuf = resampler.output_buffer_allocate(true);
-    let mut out_chunk_iter = out.axis_chunks_iter_mut(Axis(1), chunk_size_out);
-    for chunk in x.axis_chunks_iter(Axis(1), chunk_size) {
-        for (chunk_ch, buf_ch) in chunk.axis_iter(Axis(0)).zip(inbuf.iter_mut()) {
-            if chunk_ch.len() == chunk_size {
-                chunk_ch.assign_to(buf_ch);
-            } else {
-                chunk_ch.assign_to(&mut buf_ch[..chunk_ch.len()]);
-                for b in buf_ch[chunk_ch.len()..].iter_mut() {
-                    *b = 0. // Zero pad
-                }
-            }
-        }
-        resampler.process_into_buffer(&inbuf, &mut outbuf, None)?;
-        for (res_ch, mut out_ch) in
-            outbuf.iter().zip(out_chunk_iter.next().unwrap().axis_iter_mut(Axis(0)))
-        {
-            debug_assert_eq!(res_ch.len(), out_ch.len());
-            for (&x, y) in res_ch.iter().zip(out_ch.iter_mut()) {
-                *y = MaybeUninit::new(x);
-            }
-        }
-    }
-    // Another round with zeros to get remaining state buffer
-    for in_ch in inbuf.iter_mut() {
-        in_ch.fill(0.)
-    }
-    resampler.process_into_buffer(&inbuf, &mut outbuf, None)?;
-    for (res_ch, mut out_ch) in
-        outbuf.iter().zip(out_chunk_iter.next().unwrap().axis_iter_mut(Axis(0)))
-    {
-        debug_assert_eq!(res_ch.len(), out_ch.len());
-        for (&x, y) in res_ch.iter().zip(out_ch.iter_mut()) {
-            *y = MaybeUninit::new(x);
-        }
-    }
-    let mut out = unsafe { out.assume_init() };
-    out.slice_axis_inplace(
-        Axis(1),
-        Slice::from(chunk_size_out / 2..chunk_size_out / 2 + out_len),
-    );
+    // A standard layout [C, T] array is a sequential (non-interleaved) audio buffer.
+    let x = x.as_standard_layout();
+    let input = SequentialSlice::new(x.as_slice().unwrap(), channels, len)?;
+    let buf_len = resampler.process_all_needed_output_len(len).max(out_len);
+    let mut out = Array2::<f32>::zeros((channels, buf_len));
+    let mut output = SequentialSlice::new_mut(out.as_slice_mut().unwrap(), channels, buf_len)?;
+    resampler.process_all_into_buffer(&input, &mut output, len, None)?;
+    out.slice_axis_inplace(Axis(1), Slice::from(0..out_len));
     Ok(out)
 }
 
@@ -606,6 +569,29 @@ mod tests {
         let sr = reader.sr;
         let test_sample = reader.samples_arr2().unwrap();
         (test_sample, sr)
+    }
+
+    /// Resampled sine must match the ideal sine at the new rate, i.e. the resampler delay is
+    /// compensated exactly.
+    #[test]
+    fn test_resample_alignment() -> Result<()> {
+        let f = 1000f32;
+        let (sr, new_sr, len) = (44100, 48000, 44100);
+        let sine = |n: usize, sr: usize| {
+            Array2::from_shape_fn((1, n), |(_, i)| {
+                (2. * std::f32::consts::PI * f * i as f32 / sr as f32).sin()
+            })
+        };
+        let out = resample(sine(len, sr).view(), sr, new_sr, None)?;
+        let ideal = sine(out.len_of(Axis(1)), new_sr);
+        assert_eq!(out.len_of(Axis(1)), 48000);
+        // Ignore the edges, where the resampler sees the signal start/end.
+        let err = (&out - &ideal).slice(s![.., 2000..46000]).fold(0f32, |m, &e| m.max(e.abs()));
+        assert!(
+            err < 1e-2,
+            "resampled sine deviates from ideal sine by {err}"
+        );
+        Ok(())
     }
 
     fn create_out_dir() -> std::io::Result<()> {
