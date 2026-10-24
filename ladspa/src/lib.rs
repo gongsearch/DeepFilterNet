@@ -3,9 +3,10 @@ use std::fmt;
 use std::io::{self, Write};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{
-    mpsc::{sync_channel, Receiver, SyncSender}, Once,
+    mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
+    Once,
 };
-use std::thread::{self};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use df::tract::*;
@@ -22,7 +23,7 @@ type ControlRecv = Receiver<(DfControl, f32)>;
 use ::{
     event_listener::Event,
     std::sync::Arc,
-    std::thread::{sleep, JoinHandle},
+    std::thread::sleep,
     std::time::Duration,
     zbus::{blocking::ConnectionBuilder, dbus_interface},
 };
@@ -63,9 +64,14 @@ struct DfPlugin {
     channel_count: usize,
     hop_size: usize,
     control_hist: DfControlHistory,
+    worker: Option<JoinHandle<()>>, // Joined on drop, before the host may unload the library
+    worker_failed: bool,
     #[cfg(feature = "dbus")]
     _dbus: Option<(JoinHandle<()>, Arc<Event>)>, // dbus thread handle
 }
+
+// Zeros the output queue starts with, so the worker's first frames arrive in time.
+const PREFILL_FRAMES: usize = 2;
 
 const ID_MONO: u64 = 7843795;
 const ID_STEREO: u64 = 7843796;
@@ -113,12 +119,17 @@ fn get_worker_fn(
     raw_receiver: Receiver<AudioFrame>,
     clean_sender: SyncSender<AudioFrame>,
     channels: usize,
+    init_sender: SyncSender<(usize, usize)>,
     controls: ControlRecv,
     id: String,
 ) -> impl FnMut() + Send {
     move || {
         set_realtime_priority(&id);
-        let (mut df, _, _) = init_df(channels);
+        // The model lives on this thread (DfTract is not Send); report its parameters back.
+        let (mut df, sr, hop_size) = init_df(channels);
+        if init_sender.send((sr, hop_size)).is_err() {
+            return;
+        }
 
         let mut outframe = new_df_frame(&df);
 
@@ -160,7 +171,7 @@ fn get_worker_fn(
             outframe = inframe;
         }
 
-        println!("thread exiting")
+        log::debug!("DF {} | Worker thread exiting", id);
     }
 }
 
@@ -282,20 +293,21 @@ fn get_new_df(channels: usize) -> impl Fn(&PluginDescriptor, u64) -> DfPlugin {
                 .init();
         });
 
-        let (_, m_sr, hop_size) = init_df(channels);
-        assert_eq!(m_sr as u64, sample_rate, "Unsupported sample rate");
-
         let id = Uuid::new_v4().as_urn().to_string().split_at(33).1.to_string();
 
         let (control_tx, control_rx) = channel();
 
         let (raw_tx, raw_rx) = sync_channel(128);
         let (clean_tx, clean_rx) = sync_channel(128);
+        let (init_tx, init_rx) = sync_channel(1);
 
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("df-worker".into())
-            .spawn(get_worker_fn(raw_rx, clean_tx, channels, control_rx, id.clone()))
+            .spawn(get_worker_fn(raw_rx, clean_tx, channels, init_tx, control_rx, id.clone()))
             .expect("Failed to spawn DF worker thread");
+        let (m_sr, hop_size) =
+            init_rx.recv().expect("Could not initialize DeepFilter runtime in worker thread");
+        assert_eq!(m_sr as u64, sample_rate, "Unsupported sample rate");
         let hist = DfControlHistory::default();
         log::info!(
             "DF {} | Initialized plugin in {:.1}ms",
@@ -305,7 +317,7 @@ fn get_new_df(channels: usize) -> impl Fn(&PluginDescriptor, u64) -> DfPlugin {
 //        dbg!(&channels);
         DfPlugin {
             raw_audio_queue: vec![VecDeque::new(); channels],
-            cleaned_audio_queue: vec![VecDeque::from(vec![0.0; hop_size * 2]); channels],
+            cleaned_audio_queue: vec![VecDeque::from(vec![0.0; hop_size * PREFILL_FRAMES]); channels],
             raw_audio_sender: raw_tx,
             cleaned_audio_receiver: clean_rx,
             control_tx,
@@ -313,6 +325,8 @@ fn get_new_df(channels: usize) -> impl Fn(&PluginDescriptor, u64) -> DfPlugin {
             hop_size,
             id,
             control_hist: hist,
+            worker: Some(worker),
+            worker_failed: false,
             #[cfg(feature = "dbus")]
             _dbus: None,
         }
@@ -400,6 +414,15 @@ impl DfControlHistory {
 impl Plugin for DfPlugin {
     fn activate(&mut self) {
         log::info!("DF {} | activate", self.id);
+        // Drop audio left over from before a deactivate() so it is not played after resuming.
+        for q in self.raw_audio_queue.iter_mut() {
+            q.clear();
+        }
+        while self.cleaned_audio_receiver.try_recv().is_ok() {}
+        for q in self.cleaned_audio_queue.iter_mut() {
+            q.clear();
+            q.resize(self.hop_size * PREFILL_FRAMES, 0.);
+        }
         #[cfg(feature = "dbus")]
         {
             if !test_dbus_name_avail() {
@@ -461,16 +484,10 @@ impl Plugin for DfPlugin {
         for p in ports[i..].iter() {
             let &v = p.unwrap_control();
             let c = DfControl::from_port_name(p.port.name);
-            if c == DfControl::AttenLim && v >= 100. {
-                for (i_ch, o_ch) in input_ports.iter().zip(output_ports.iter_mut()) {
-                    for (&i, o) in i_ch.iter().zip(o_ch.iter_mut()) {
-                        *o = i
-                    }
-                }
-            }
             if v != self.control_hist.get(&c) {
                 self.control_hist.set(&c, v);
-                self.control_tx.send((c, v)).expect("Failed to send control parameter");
+                // Only fails if the worker is gone, which is reported below.
+                let _ = self.control_tx.send((c, v));
             }
         }
 
@@ -491,13 +508,17 @@ impl Plugin for DfPlugin {
                     *i = queue_channel.pop_front().unwrap();
                 }
             }
-            if self.raw_audio_sender.try_send(frame).is_err() {
-                log::warn!(
-                    "DF {} | Processing thread is overloaded! Dropping frame",
-                    self.id,
-                );
-/*                dbg!(&e);
-                dbg!(self.hop_size);*/
+            match self.raw_audio_sender.try_send(frame) {
+                Ok(()) => (),
+                Err(TrySendError::Full(_)) => {
+                    log::warn!("DF {} | Processing thread is overloaded! Dropping frame", self.id)
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    if !self.worker_failed {
+                        log::error!("DF {} | Worker thread died, output is silent", self.id);
+                        self.worker_failed = true;
+                    }
+                }
             }
         }
 
@@ -523,6 +544,20 @@ impl Plugin for DfPlugin {
         while self.cleaned_audio_queue[0].len() > sample_count.max(self.hop_size) {
             for channel in self.cleaned_audio_queue.iter_mut() {
                 channel.pop_front().unwrap();
+            }
+        }
+    }
+}
+
+impl Drop for DfPlugin {
+    fn drop(&mut self) {
+        // Disconnect both channels so the worker leaves its loop (also if it is blocked sending a
+        // frame), then wait for it: its code must not run anymore once the host unloads us.
+        drop(std::mem::replace(&mut self.raw_audio_sender, sync_channel(0).0));
+        drop(std::mem::replace(&mut self.cleaned_audio_receiver, sync_channel(0).1));
+        if let Some(h) = self.worker.take() {
+            if h.join().is_err() {
+                log::error!("DF {} | Worker thread panicked", self.id);
             }
         }
     }
@@ -564,8 +599,15 @@ fn get_dbus_worker(
         log::debug!("{id} | Initializing dbus server");
         let done_listener = done.clone().listen();
         let control = DfDbusControl { tx: tx.clone() };
-        let con = build_dbus_session(control).expect("Failed to init dbus session");
-        init.notify(1); // Notify caller that dbus server has been initialized.
+        let con = build_dbus_session(control);
+        init.notify(1); // Notify caller that dbus server init is done, also on error.
+        let con = match con {
+            Ok(con) => con,
+            Err(e) => {
+                log::error!("{id} | Failed to init dbus session: {e}");
+                return;
+            }
+        };
         done_listener.wait();
         con.release_name(DBUS_NAME).expect("Failed to release dbus name");
         log::debug!("{id} | Got done notification. Releasing dbus name");
@@ -763,5 +805,27 @@ pub fn get_ladspa_descriptor(index: u64) -> Option<PluginDescriptor> {
             new: |d, sr| Box::new(get_new_df(2)(d, sr)),
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread_count() -> usize {
+        std::fs::read_dir("/proc/self/task").unwrap().count()
+    }
+
+    #[test]
+    fn drop_joins_worker_thread() {
+        let before = thread_count();
+        for index in [0, 1, 0, 1] {
+            let desc = get_ladspa_descriptor(index).unwrap();
+            let mut plugin = (desc.new)(&desc, 48000);
+            plugin.activate();
+            plugin.deactivate();
+            drop(plugin);
+            assert_eq!(thread_count(), before, "worker thread still running after drop");
+        }
     }
 }
