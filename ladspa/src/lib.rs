@@ -1,4 +1,7 @@
+mod ffi;
+
 use std::collections::VecDeque;
+use std::ffi::c_int;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::mpsc::{channel, Sender};
@@ -11,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use df::tract::*;
-use ladspa::{DefaultValue, Plugin, PluginDescriptor, Port, PortConnection, PortDescriptor};
+use ffi::{PluginInfo, PortInfo, PortKind, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MINIMUM};
 use ndarray::{prelude::*, OwnedRepr};
 use uuid::Uuid;
 
@@ -22,31 +25,31 @@ type ControlProd = Sender<(DfControl, f32)>;
 type ControlRecv = Receiver<(DfControl, f32)>;
 #[cfg(feature = "dbus")]
 use ::{
-    event_listener::Event,
+    event_listener::{Event, Listener},
     std::thread::sleep,
-    zbus::{blocking::ConnectionBuilder, dbus_interface},
+    zbus::{blocking::connection::Builder as ConnectionBuilder, interface},
 };
 #[cfg(feature = "dbus")]
 const DBUS_NAME: &str = "org.deepfilter.DeepFilterLadspa";
 #[cfg(feature = "dbus")]
 const DBUS_PATH: &str = "/org/deepfilter/DeepFilterLadspa";
 
-const ATTEN_LIM_DEF: DefaultValue = DefaultValue::Maximum;
+const ATTEN_LIM_DEF: c_int = HINT_DEFAULT_MAXIMUM;
 const ATTEN_LIM_MIN: f32 = 0.;
 const ATTEN_LIM_MAX: f32 = 100.;
-const PF_BETA_DEF: DefaultValue = DefaultValue::Minimum;
+const PF_BETA_DEF: c_int = HINT_DEFAULT_MINIMUM;
 const PF_BETA_MIN: f32 = 0.;
 const PF_BETA_MAX: f32 = 0.05;
-const MIN_PROC_THRESH_DEF: DefaultValue = DefaultValue::Minimum;
+const MIN_PROC_THRESH_DEF: c_int = HINT_DEFAULT_MINIMUM;
 const MIN_PROC_THRESH_MIN: f32 = -15.;
 const MIN_PROC_THRESH_MAX: f32 = 35.;
-const MAX_ERB_BUF_DEF: DefaultValue = DefaultValue::Maximum;
+const MAX_ERB_BUF_DEF: c_int = HINT_DEFAULT_MAXIMUM;
 const MAX_ERB_BUF_MIN: f32 = -15.;
 const MAX_ERB_BUF_MAX: f32 = 35.;
-const MAX_DF_BUF_DEF: DefaultValue = DefaultValue::Maximum;
+const MAX_DF_BUF_DEF: c_int = HINT_DEFAULT_MAXIMUM;
 const MAX_DF_BUF_MIN: f32 = -15.;
 const MAX_DF_BUF_MAX: f32 = 35.;
-const MIN_PROC_BUF_DEF: DefaultValue = DefaultValue::Minimum;
+const MIN_PROC_BUF_DEF: c_int = HINT_DEFAULT_MINIMUM;
 const MIN_PROC_BUF_MIN: f32 = 0.;
 const MIN_PROC_BUF_MAX: f32 = 10.;
 // SCHED_FIFO priority of the worker thread, below PipeWire's data loop (83-88).
@@ -80,9 +83,6 @@ const POOL_INIT_FRAMES: usize = 32;
 // Samples per channel reserved for the audio queues (PipeWire's max. quantum is 8192).
 const QUEUE_CAPACITY: usize = 16384;
 
-const ID_MONO: u64 = 7843795;
-const ID_STEREO: u64 = 7843796;
-
 fn log_format(buf: &mut env_logger::fmt::Formatter, record: &log::Record) -> io::Result<()> {
     let ts = buf.timestamp_millis();
     let module = if let Some(m) = record.module_path() {
@@ -94,9 +94,9 @@ fn log_format(buf: &mut env_logger::fmt::Formatter, record: &log::Record) -> io:
 
     writeln!(
         buf,
-        "{} | {} | {} {}",
+        "{} | {level_style}{}{level_style:#} | {} {}",
         ts,
-        level_style.value(record.level()),
+        record.level(),
         module,
         record.args()
     )
@@ -319,8 +319,8 @@ fn init_df(channels: usize) -> (DfTract, usize, usize) {
     (df, sr, frame_size)
 }
 
-fn get_new_df(channels: usize) -> impl Fn(&PluginDescriptor, u64) -> DfPlugin {
-    move |_: &PluginDescriptor, sample_rate: u64| {
+fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
+    {
         let t0 = Instant::now();
         let f = match std::env::var("RUST_LOG_STYLE") {
             Ok(s) if s == "SYSTEMD" => syslog_format,
@@ -406,7 +406,7 @@ fn get_new_df(channels: usize) -> impl Fn(&PluginDescriptor, u64) -> DfPlugin {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum DfControl {
     AttenLim,
     PfBeta,
@@ -415,19 +415,15 @@ enum DfControl {
     MaxDfThreshDb,
     MinBufferFrames,
 }
-impl DfControl {
-    fn from_port_name(name: &str) -> Self {
-        match name {
-            "Attenuation Limit (dB)" => Self::AttenLim,
-            "Post Filter Beta" => Self::PfBeta,
-            "Min processing threshold (dB)" => Self::MinThreshDb,
-            "Max ERB processing threshold (dB)" => Self::MaxErbThreshDb,
-            "Max DF processing threshold (dB)" => Self::MaxDfThreshDb,
-            "Min Processing Buffer (frames)" => Self::MinBufferFrames,
-            _ => panic!("name not found"),
-        }
-    }
-}
+/// Control ports in port order (after the audio ports); must match CONTROL_PORTS.
+const CONTROLS: [DfControl; 6] = [
+    DfControl::AttenLim,
+    DfControl::MinThreshDb,
+    DfControl::MaxErbThreshDb,
+    DfControl::MaxDfThreshDb,
+    DfControl::MinBufferFrames,
+    DfControl::PfBeta,
+];
 impl fmt::Display for DfControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -484,7 +480,7 @@ impl DfControlHistory {
     }
 }
 
-impl Plugin for DfPlugin {
+impl DfPlugin {
     fn activate(&mut self) {
         log::info!("DF {} | activate", self.id);
         // Drop audio left over from before a deactivate() so it is not played after resuming.
@@ -542,12 +538,17 @@ impl Plugin for DfPlugin {
         }
     }
 
-    fn run<'a>(&mut self, sample_count: usize, ports: &[&'a PortConnection<'a>]) {
-        // Runs on the host's audio thread: no allocation, blocking or logging in the normal path.
+    /// Processes one block. Runs on the host's audio thread: no allocation, blocking or logging
+    /// in the normal path.
+    ///
+    /// # Safety
+    /// `ports` holds one valid pointer per port (audio inputs, audio outputs, controls, in
+    /// descriptor order); audio buffers hold `sample_count` samples. Input and output buffers
+    /// may be the same memory, so all input is read before any output is written.
+    unsafe fn run(&mut self, sample_count: usize, ports: &[*mut f32]) {
         let ch = self.channel_count;
-        for p in ports[2 * ch..].iter() {
-            let &v = p.unwrap_control();
-            let c = DfControl::from_port_name(p.port.name);
+        for (&p, c) in ports[2 * ch..].iter().zip(CONTROLS) {
+            let v = *p;
             if v != self.control_hist.get(&c) {
                 self.control_hist.set(&c, v);
                 // Only fails if the worker is gone, which is handled below.
@@ -556,20 +557,14 @@ impl Plugin for DfPlugin {
         }
 
         if self.passthrough {
-            for (i, o) in ports[..ch].iter().zip(&ports[ch..2 * ch]) {
-                let i = i.unwrap_audio();
-                let mut o = o.unwrap_audio_mut();
-                // The host may connect input and output to the same buffer.
-                if i.as_ptr() != o.as_ptr() {
-                    let n = i.len().min(o.len());
-                    o[..n].copy_from_slice(&i[..n]);
-                }
+            for c in 0..ch {
+                std::ptr::copy(ports[c], ports[ch + c], sample_count);
             }
             return;
         }
 
-        for (port, queue) in ports[..ch].iter().zip(self.raw_audio_queue.iter_mut()) {
-            queue.extend(port.unwrap_audio().iter());
+        for (&port, queue) in ports[..ch].iter().zip(self.raw_audio_queue.iter_mut()) {
+            queue.extend(std::slice::from_raw_parts(port, sample_count));
         }
 
         while self.raw_audio_queue[0].len() >= self.hop_size {
@@ -605,10 +600,10 @@ impl Plugin for DfPlugin {
             self.recycle_frame(frame);
         }
 
-        for (port, queue_channel) in
+        for (&port, queue_channel) in
             ports[ch..2 * ch].iter().zip(self.cleaned_audio_queue.iter_mut())
         {
-            for o in port.unwrap_audio_mut().iter_mut() {
+            for o in std::slice::from_raw_parts_mut(port, sample_count).iter_mut() {
                 *o = queue_channel.pop_front().unwrap_or_default();
             }
         }
@@ -659,7 +654,7 @@ impl Drop for DfPlugin {
 #[cfg(feature = "dbus")]
 fn build_dbus_session<I>(control: I) -> Result<zbus::blocking::Connection, zbus::Error>
 where
-    I: zbus::Interface,
+    I: zbus::object_server::Interface,
 {
     ConnectionBuilder::session()?
         .name(DBUS_NAME)?
@@ -710,7 +705,7 @@ fn get_dbus_worker(
 #[cfg(feature = "dbus")]
 struct DfDbusControlDummy {}
 #[cfg(feature = "dbus")]
-#[dbus_interface(name = "org.deepfilter.DeepFilterLadspa")]
+#[interface(name = "org.deepfilter.DeepFilterLadspa")]
 impl DfDbusControlDummy {}
 
 #[cfg(feature = "dbus")]
@@ -719,7 +714,7 @@ struct DfDbusControl {
 }
 
 #[cfg(feature = "dbus")]
-#[dbus_interface(name = "org.deepfilter.DeepFilterLadspa")]
+#[interface(name = "org.deepfilter.DeepFilterLadspa")]
 impl DfDbusControl {
     fn atten_lim(&self, lim: u32) {
         self.tx
@@ -746,168 +741,121 @@ impl DfDbusControl {
     }
 }
 
-#[no_mangle]
-pub fn get_ladspa_descriptor(index: u64) -> Option<PluginDescriptor> {
-    match index {
-        0 => Some(PluginDescriptor {
-            unique_id: ID_MONO,
-            label: "deep_filter_mono",
-            properties: ladspa::PROP_NONE,
-            name: "DeepFilter Mono",
-            maker: "Hendrik Schröter",
-            copyright: "MIT/Apache",
-            ports: vec![
-                Port {
-                    name: "Audio In",
-                    desc: PortDescriptor::AudioInput,
-                    ..Default::default()
-                },
-                Port {
-                    name: "Audio Out",
-                    desc: PortDescriptor::AudioOutput,
-                    ..Default::default()
-                },
-                Port {
-                    name: "Attenuation Limit (dB)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(ATTEN_LIM_DEF),
-                    lower_bound: Some(ATTEN_LIM_MIN),
-                    upper_bound: Some(ATTEN_LIM_MAX),
-                },
-                Port {
-                    name: "Min processing threshold (dB)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(MIN_PROC_THRESH_DEF),
-                    lower_bound: Some(MIN_PROC_THRESH_MIN),
-                    upper_bound: Some(MIN_PROC_THRESH_MAX),
-                },
-                Port {
-                    name: "Max ERB processing threshold (dB)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(MAX_ERB_BUF_DEF),
-                    lower_bound: Some(MAX_ERB_BUF_MIN),
-                    upper_bound: Some(MAX_ERB_BUF_MAX),
-                },
-                Port {
-                    name: "Max DF processing threshold (dB)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(MAX_DF_BUF_DEF),
-                    lower_bound: Some(MAX_DF_BUF_MIN),
-                    upper_bound: Some(MAX_DF_BUF_MAX),
-                },
-                Port {
-                    name: "Min Processing Buffer (frames)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(MIN_PROC_BUF_DEF),
-                    lower_bound: Some(MIN_PROC_BUF_MIN),
-                    upper_bound: Some(MIN_PROC_BUF_MAX),
-                },
-                Port {
-                    name: "Post Filter Beta",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(PF_BETA_DEF),
-                    lower_bound: Some(PF_BETA_MIN),
-                    upper_bound: Some(PF_BETA_MAX),
-                },
-            ],
-            new: |d, sr| Box::new(get_new_df(1)(d, sr)),
-        }),
-        1 => Some(PluginDescriptor {
-            unique_id: ID_STEREO,
-            label: "deep_filter_stereo",
-            properties: ladspa::PROP_NONE,
-            name: "DeepFilter Stereo",
-            maker: "Hendrik Schröter",
-            copyright: "MIT/Apache",
-            ports: vec![
-                Port {
-                    name: "Audio In L",
-                    desc: PortDescriptor::AudioInput,
-                    ..Default::default()
-                },
-                Port {
-                    name: "Audio In R",
-                    desc: PortDescriptor::AudioInput,
-                    ..Default::default()
-                },
-                Port {
-                    name: "Audio Out L",
-                    desc: PortDescriptor::AudioOutput,
-                    ..Default::default()
-                },
-                Port {
-                    name: "Audio Out R",
-                    desc: PortDescriptor::AudioOutput,
-                    ..Default::default()
-                },
-                Port {
-                    name: "Attenuation Limit (dB)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(ATTEN_LIM_DEF),
-                    lower_bound: Some(ATTEN_LIM_MIN),
-                    upper_bound: Some(ATTEN_LIM_MAX),
-                },
-                Port {
-                    name: "Min processing threshold (dB)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(MIN_PROC_THRESH_DEF),
-                    lower_bound: Some(MIN_PROC_THRESH_MIN),
-                    upper_bound: Some(MIN_PROC_THRESH_MAX),
-                },
-                Port {
-                    name: "Max ERB processing threshold (dB)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(MAX_ERB_BUF_DEF),
-                    lower_bound: Some(MAX_ERB_BUF_MIN),
-                    upper_bound: Some(MAX_ERB_BUF_MAX),
-                },
-                Port {
-                    name: "Max DF processing threshold (dB)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(MAX_DF_BUF_DEF),
-                    lower_bound: Some(MAX_DF_BUF_MIN),
-                    upper_bound: Some(MAX_DF_BUF_MAX),
-                },
-                Port {
-                    name: "Min Processing Buffer (frames)",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(MIN_PROC_BUF_DEF),
-                    lower_bound: Some(MIN_PROC_BUF_MIN),
-                    upper_bound: Some(MIN_PROC_BUF_MAX),
-                },
-                Port {
-                    name: "Post Filter Beta",
-                    desc: PortDescriptor::ControlInput,
-                    hint: None,
-                    default: Some(PF_BETA_DEF),
-                    lower_bound: Some(PF_BETA_MIN),
-                    upper_bound: Some(PF_BETA_MAX),
-                },
-            ],
-            new: |d, sr| Box::new(get_new_df(2)(d, sr)),
-        }),
-        _ => None,
+const fn audio_port(name: &'static std::ffi::CStr, kind: PortKind) -> PortInfo {
+    PortInfo {
+        name,
+        kind,
+        default: 0,
+        bounds: None,
     }
 }
+
+const fn control_port(
+    name: &'static std::ffi::CStr,
+    default: c_int,
+    min: f32,
+    max: f32,
+) -> PortInfo {
+    PortInfo {
+        name,
+        kind: PortKind::ControlIn,
+        default,
+        bounds: Some((min, max)),
+    }
+}
+
+/// Control ports, in the order of CONTROLS.
+const CONTROL_PORTS: [PortInfo; 6] = [
+    control_port(
+        c"Attenuation Limit (dB)",
+        ATTEN_LIM_DEF,
+        ATTEN_LIM_MIN,
+        ATTEN_LIM_MAX,
+    ),
+    control_port(
+        c"Min processing threshold (dB)",
+        MIN_PROC_THRESH_DEF,
+        MIN_PROC_THRESH_MIN,
+        MIN_PROC_THRESH_MAX,
+    ),
+    control_port(
+        c"Max ERB processing threshold (dB)",
+        MAX_ERB_BUF_DEF,
+        MAX_ERB_BUF_MIN,
+        MAX_ERB_BUF_MAX,
+    ),
+    control_port(
+        c"Max DF processing threshold (dB)",
+        MAX_DF_BUF_DEF,
+        MAX_DF_BUF_MIN,
+        MAX_DF_BUF_MAX,
+    ),
+    control_port(
+        c"Min Processing Buffer (frames)",
+        MIN_PROC_BUF_DEF,
+        MIN_PROC_BUF_MIN,
+        MIN_PROC_BUF_MAX,
+    ),
+    control_port(c"Post Filter Beta", PF_BETA_DEF, PF_BETA_MIN, PF_BETA_MAX),
+];
+
+static MONO_PORTS: [PortInfo; 8] = {
+    let [c0, c1, c2, c3, c4, c5] = CONTROL_PORTS;
+    [
+        audio_port(c"Audio In", PortKind::AudioIn),
+        audio_port(c"Audio Out", PortKind::AudioOut),
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+    ]
+};
+
+static STEREO_PORTS: [PortInfo; 10] = {
+    let [c0, c1, c2, c3, c4, c5] = CONTROL_PORTS;
+    [
+        audio_port(c"Audio In L", PortKind::AudioIn),
+        audio_port(c"Audio In R", PortKind::AudioIn),
+        audio_port(c"Audio Out L", PortKind::AudioOut),
+        audio_port(c"Audio Out R", PortKind::AudioOut),
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+    ]
+};
+
+/// Plugins exported by `ladspa_descriptor`, by index.
+static PLUGINS: [PluginInfo; 2] = [
+    PluginInfo {
+        unique_id: 7843795,
+        label: c"deep_filter_mono",
+        name: c"DeepFilter Mono",
+        maker: c"Hendrik Schröter",
+        copyright: c"MIT/Apache",
+        channels: 1,
+        ports: &MONO_PORTS,
+    },
+    PluginInfo {
+        unique_id: 7843796,
+        label: c"deep_filter_stereo",
+        name: c"DeepFilter Stereo",
+        maker: c"Hendrik Schröter",
+        copyright: c"MIT/Apache",
+        channels: 2,
+        ports: &STEREO_PORTS,
+    },
+];
 
 #[cfg(test)]
 mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::sync::{Mutex, MutexGuard};
-
-    use ladspa::PortData;
 
     use super::*;
 
@@ -935,6 +883,17 @@ mod tests {
     #[global_allocator]
     static ALLOC: CountingAlloc = CountingAlloc;
 
+    /// Deterministic noise in [-0.5, 0.5).
+    pub(crate) fn test_signal(n: usize) -> Vec<f32> {
+        let mut seed = 1u32;
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+            })
+            .collect()
+    }
+
     /// Connects mono ports like a host would and calls run() `cycles` times with `block`
     /// samples, at real-time pace. Returns the allocations during the last `measure` cycles and
     /// the last output block.
@@ -944,54 +903,27 @@ mod tests {
         cycles: usize,
         measure: usize,
     ) -> (usize, Vec<f32>) {
-        let desc = get_ladspa_descriptor(0).unwrap();
-        let mut seed = 1u32;
-        let input: Vec<f32> = (0..block)
-            .map(|_| {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
-            })
-            .collect();
+        let mut input = test_signal(block);
         let mut output = vec![0f32; block];
         // Attenuation limit 0 dB: the worker returns its input unchanged.
-        let controls: Vec<f32> = vec![0., -15., 35., 35., 0., 0.];
-        let out_cell = RefCell::new(&mut output[..]);
-        let mut conns = vec![
-            PortConnection {
-                port: desc.ports[0],
-                data: PortData::AudioInput(&input),
-            },
-            PortConnection {
-                port: desc.ports[1],
-                data: PortData::AudioOutput(out_cell),
-            },
-        ];
-        for (port, v) in desc.ports[2..].iter().zip(&controls) {
-            conns.push(PortConnection {
-                port: *port,
-                data: PortData::ControlInput(v),
-            });
-        }
-        let ports: Vec<&PortConnection> = conns.iter().collect();
+        let mut controls = [0f32, -15., 35., 35., 0., 0.];
+        let mut ports = vec![input.as_mut_ptr(), output.as_mut_ptr()];
+        ports.extend(controls.iter_mut().map(|c| c as *mut f32));
         let t_block = Duration::from_secs_f64(block as f64 / 48000.);
         let mut allocs = 0;
         for i in 0..cycles {
             let before = ALLOCS.with(|c| c.get());
-            plugin.run(block, &ports);
+            unsafe { plugin.run(block, &ports) };
             if i >= cycles - measure {
                 allocs += ALLOCS.with(|c| c.get()) - before;
             }
             thread::sleep(t_block);
         }
-        let last = match &conns[1].data {
-            PortData::AudioOutput(o) => o.borrow().to_vec(),
-            _ => unreachable!(),
-        };
-        (allocs, last)
+        (allocs, output)
     }
 
     /// Tests count the process's threads, so they must not run concurrently.
-    fn serial() -> MutexGuard<'static, ()> {
+    pub(crate) fn serial() -> MutexGuard<'static, ()> {
         static SERIAL: Mutex<()> = Mutex::new(());
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1009,9 +941,8 @@ mod tests {
     fn drop_joins_worker_thread() {
         let _serial = serial();
         let before = thread_count();
-        for index in [0, 1, 0, 1] {
-            let desc = get_ladspa_descriptor(index).unwrap();
-            let mut plugin = (desc.new)(&desc, 48000);
+        for channels in [1, 2, 1, 2] {
+            let mut plugin = new_df_plugin(channels, 48000);
             plugin.activate();
             plugin.deactivate();
             drop(plugin);
@@ -1026,8 +957,7 @@ mod tests {
     #[test]
     fn run_does_not_allocate() {
         let _serial = serial();
-        let desc = get_ladspa_descriptor(0).unwrap();
-        let mut plugin = get_new_df(1)(&desc, 48000);
+        let mut plugin = new_df_plugin(1, 48000);
         plugin.activate();
         let (allocs, out) = run_mono(&mut plugin, 1024, 100, 50);
         assert_eq!(allocs, 0, "run() allocated memory");
@@ -1039,18 +969,12 @@ mod tests {
     fn unsupported_sample_rate_passes_audio_through() {
         let _serial = serial();
         let before = thread_count();
-        let desc = get_ladspa_descriptor(0).unwrap();
-        let mut plugin = get_new_df(1)(&desc, 44100);
+        let mut plugin = new_df_plugin(1, 44100);
         assert!(plugin.passthrough);
         assert_eq!(thread_count(), before, "worker thread still running");
         plugin.activate();
         let (allocs, out) = run_mono(&mut plugin, 256, 3, 3);
         assert_eq!(allocs, 0);
-        let mut seed = 1u32;
-        let first = {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
-        };
-        assert_eq!(out[0], first, "input was not passed through");
+        assert_eq!(out, test_signal(256), "input was not passed through");
     }
 }
