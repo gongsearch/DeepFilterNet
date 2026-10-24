@@ -613,7 +613,7 @@ impl DatasetBuilder {
             config.insert(ds.name(), cfg);
             log::debug!(
                 "Opened {} {} dataset {} with {} samples",
-                &ds.dstype,
+                ds.dstype,
                 datasets.split,
                 ds.name(),
                 ds.len()

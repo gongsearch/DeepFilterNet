@@ -27,7 +27,7 @@ type ControlRecv = Receiver<(DfControl, f32)>;
 use ::{
     event_listener::{Event, Listener},
     std::thread::sleep,
-    zbus::{blocking::connection::Builder as ConnectionBuilder, interface},
+    zbus::interface,
 };
 #[cfg(feature = "dbus")]
 const DBUS_NAME: &str = "org.deepfilter.DeepFilterLadspa";
@@ -270,15 +270,15 @@ fn set_realtime_priority(id: &str) {
 /// priority is capped one below RTKit's maximum to stay below the host's audio thread.
 #[cfg(all(target_os = "linux", feature = "rtkit"))]
 fn rtkit_make_realtime(id: &str, prio: i32) -> Result<i32, Box<dyn std::error::Error>> {
-    let con = zbus::blocking::Connection::system()?;
-    let rtkit = zbus::blocking::Proxy::new(
+    let con = zbus::block_on(zbus::Connection::system())?;
+    let rtkit = zbus::block_on(zbus::Proxy::new(
         &con,
         "org.freedesktop.RealtimeKit1",
         "/org/freedesktop/RealtimeKit1",
         "org.freedesktop.RealtimeKit1",
-    )?;
-    let max_prio: i32 = rtkit.get_property("MaxRealtimePriority")?;
-    let rttime_max: i64 = rtkit.get_property("RTTimeUSecMax")?;
+    ))?;
+    let max_prio: i32 = zbus::block_on(rtkit.get_property("MaxRealtimePriority"))?;
+    let rttime_max: i64 = zbus::block_on(rtkit.get_property("RTTimeUSecMax"))?;
     let prio = prio.min(max_prio - 1).max(1);
 
     let mut rl = libc::rlimit {
@@ -303,7 +303,7 @@ fn rtkit_make_realtime(id: &str, prio: i32) -> Result<i32, Box<dyn std::error::E
     }
 
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
-    rtkit.call::<_, _, ()>("MakeThreadRealtime", &(tid, prio as u32))?;
+    zbus::block_on(rtkit.call::<_, _, ()>("MakeThreadRealtime", &(tid, prio as u32)))?;
     Ok(prio)
 }
 
@@ -365,7 +365,7 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
         let hist = DfControlHistory::default();
         log::info!(
             "DF {} | Initialized plugin in {:.1}ms",
-            &id,
+            id,
             t0.elapsed().as_secs_f32() * 1000.
         );
         //        dbg!(&channels);
@@ -652,21 +652,24 @@ impl Drop for DfPlugin {
 }
 
 #[cfg(feature = "dbus")]
-fn build_dbus_session<I>(control: I) -> Result<zbus::blocking::Connection, zbus::Error>
+fn build_dbus_session<I>(control: I) -> Result<zbus::Connection, zbus::Error>
 where
     I: zbus::object_server::Interface,
 {
-    ConnectionBuilder::session()?
-        .name(DBUS_NAME)?
-        .serve_at(DBUS_PATH, control)?
-        .build()
+    // zbus serves the interface on its own helper thread once the connection is built.
+    zbus::block_on(
+        zbus::connection::Builder::session()
+            .name(DBUS_NAME)
+            .serve_at(DBUS_PATH, control)
+            .build(),
+    )
 }
 #[cfg(feature = "dbus")]
 fn test_dbus_name_avail() -> bool {
     let control = DfDbusControlDummy {};
     match build_dbus_session(control) {
         Ok(con) => {
-            con.release_name(DBUS_NAME).expect("Failed to release dbus name");
+            zbus::block_on(con.release_name(DBUS_NAME)).expect("Failed to release dbus name");
             true
         }
         Err(e) => {
@@ -697,7 +700,7 @@ fn get_dbus_worker(
             }
         };
         done_listener.wait();
-        con.release_name(DBUS_NAME).expect("Failed to release dbus name");
+        zbus::block_on(con.release_name(DBUS_NAME)).expect("Failed to release dbus name");
         log::debug!("{id} | Got done notification. Releasing dbus name");
     }
 }
