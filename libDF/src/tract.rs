@@ -190,6 +190,13 @@ impl Default for RuntimeParams {
 
 pub type TractModel = TypedSimpleState;
 
+/// ERB gains of one frame, as decided by the LSNR thresholds.
+enum Gains {
+    Mask(Tensor), // Estimated by the ERB decoder
+    Zeros,        // Only noise detected: zero mask
+    Skip,         // Clean speech: no mask
+}
+
 #[derive(Clone)]
 pub struct DfTract {
     enc: TractModel,
@@ -445,6 +452,18 @@ impl DfTract {
     ///     - gains: Gain estimates of shape `[n_ch, 1, 1, n_erb]`.
     ///     - coefs: Real-valued DF coefficients estimates of shape `[n_ch, 1, 1, n_erb, 2]`.
     pub fn process_raw(&mut self) -> Result<(f32, Option<Tensor>, Option<Tensor>)> {
+        let (lsnr, gains, coefs) = self.run_models()?;
+        let gains = match gains {
+            Gains::Mask(m) => Some(m),
+            Gains::Zeros => Some(Tensor::zero::<f32>(&[self.ch, self.nb_erb])?),
+            Gains::Skip => None,
+        };
+        Ok((lsnr, gains, coefs))
+    }
+
+    /// Like process_raw(), but a zero mask is not allocated as a tensor (process() applies the
+    /// preallocated `m_zeros` instead).
+    fn run_models(&mut self) -> Result<(f32, Gains, Option<Tensor>)> {
         let spec = self.spec_buf.to_plain_array_view()?;
         let ch = spec.len_of(Axis(0));
 
@@ -501,11 +520,11 @@ impl DfTract {
             let mut m = m.pop().unwrap().into_tensor();
             m.remove_axis(1)?;
             m.remove_axis(1)?;
-            Some(m)
+            Gains::Mask(m)
         } else if apply_gain_zeros {
-            Some(Tensor::zero::<f32>(&[self.ch, self.nb_erb])?)
+            Gains::Zeros
         } else {
-            None
+            Gains::Skip
         };
 
         let coefs = if apply_df {
@@ -579,7 +598,7 @@ impl DfTract {
             return Ok(35.);
         }
 
-        let (lsnr, gains, coefs) = self.process_raw()?;
+        let (lsnr, gains, coefs) = self.run_models()?;
 
         let (apply_erb, _, _) = self.apply_stages(lsnr);
         let mut spec = self
@@ -587,7 +606,16 @@ impl DfTract {
             .get_mut(self.df_order - 1)
             .unwrap()
             .to_plain_array_view_mut()?;
-        if let Some(gains) = gains {
+        if let Gains::Zeros = gains {
+            // Only noise detected: apply the preallocated zero mask (no tensor allocation)
+            for mut spec_ch in spec.axis_iter_mut(Axis(0)) {
+                self.df_states[0].apply_mask(
+                    as_slice_mut_complex(spec_ch.as_slice_mut().unwrap()),
+                    &self.m_zeros,
+                );
+            }
+            self.skip_counter = 0;
+        } else if let Gains::Mask(gains) = gains {
             let mut gains = gains.into_plain_array()?;
             if gains.shape()[0] < noisy.shape()[0] {
                 // Mask was reduced to single channel
