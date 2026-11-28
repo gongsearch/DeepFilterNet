@@ -1,4 +1,5 @@
 mod ffi;
+mod metrics;
 
 use std::collections::VecDeque;
 use std::ffi::c_int;
@@ -16,6 +17,7 @@ use df::tract::*;
 use ffi::{
     PluginInfo, PortInfo, PortKind, HINT_DEFAULT_1, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MINIMUM,
 };
+use metrics::{Metrics, Watch, METRICS_FRAMES};
 use ndarray::{prelude::*, OwnedRepr};
 use uuid::Uuid;
 
@@ -74,6 +76,10 @@ struct DfPlugin {
     buffer_frames: usize,        // Reserve frames in the output queue ('Min Processing Buffer')
     worker: Option<JoinHandle<()>>, // Joined on drop, before the host may unload the library
     passthrough: bool,           // No worker (unsupported sample rate or it died): copy input
+    watch: Arc<Watch>,           // Metrics lease, extended by clients over D-Bus
+    metrics_rx: Option<Receiver<Metrics>>, // Taken by the D-Bus instance thread
+    #[cfg(feature = "dbus")]
+    metrics_dbus: Option<JoinHandle<()>>, // D-Bus instance thread (Watch method, Metrics signal)
     #[cfg(feature = "dbus")]
     _dbus: Option<(JoinHandle<()>, Arc<Event>)>, // dbus thread handle
 }
@@ -144,6 +150,8 @@ fn get_worker_fn(
     controls: ControlRecv,
     counters: Arc<Counters>,
     id: String,
+    watch: Arc<Watch>,
+    metrics_tx: SyncSender<Metrics>,
 ) -> impl FnMut() + Send {
     move || {
         set_realtime_priority(&id);
@@ -158,6 +166,7 @@ fn get_worker_fn(
         let t_audio_ms = df.hop_size as f32 / df.sr as f32 * 1000.;
         let (mut dropped, mut missing) = (0, 0);
         let mut t_drop_log: Option<Instant> = None;
+        let mut metrics = Metrics::default();
 
         while let Ok(inframe) = raw_receiver.recv() {
             while let Ok((c, v)) = controls.try_recv() {
@@ -188,13 +197,33 @@ fn get_worker_fn(
                 td_ms / t_audio_ms
             );
 
+            let watched = watch.active(metrics::now_ms());
+            if watched {
+                metrics.add_frame(inframe.view(), outframe.view(), df.last_stage, lsnr, td_ms);
+            }
+
             if clean_sender.send(outframe).is_err() {
                 break;
             }
 
             // Logged here instead of in run(), at most once per second.
-            dropped += counters.dropped_frames.swap(0, Ordering::Relaxed);
-            missing += counters.underruns.swap(0, Ordering::Relaxed);
+            let (d, m) = (
+                counters.dropped_frames.swap(0, Ordering::Relaxed),
+                counters.underruns.swap(0, Ordering::Relaxed),
+            );
+            dropped += d;
+            missing += m;
+            if watched {
+                metrics.dropped_frames += d as u32;
+                metrics.underrun_samples += m as u32;
+                if metrics.frames >= METRICS_FRAMES {
+                    // Never blocks; a summary is dropped if nobody takes them.
+                    let _ = metrics_tx.try_send(metrics);
+                    metrics = Metrics::default();
+                }
+            } else if metrics.frames > 0 {
+                metrics = Metrics::default();
+            }
             if (dropped > 0 || missing > 0)
                 && t_drop_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
             {
@@ -373,6 +402,8 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
         let (clean_tx, clean_rx) = sync_channel(CHANNEL_FRAMES);
         let (init_tx, init_rx) = sync_channel(1);
         let counters = Arc::new(Counters::default());
+        let watch = Arc::new(Watch::default());
+        let (metrics_tx, metrics_rx) = sync_channel(8);
 
         let worker = thread::Builder::new()
             .name("df-worker".into())
@@ -384,6 +415,8 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
                 control_rx,
                 counters.clone(),
                 id.clone(),
+                watch.clone(),
+                metrics_tx,
             ))
             .expect("Failed to spawn DF worker thread");
         let (m_sr, hop_size) = init_rx
@@ -417,6 +450,10 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
             buffer_frames: BUFFER_FRAMES_DEF,
             worker: Some(worker),
             passthrough: false,
+            watch,
+            metrics_rx: Some(metrics_rx),
+            #[cfg(feature = "dbus")]
+            metrics_dbus: None,
             #[cfg(feature = "dbus")]
             _dbus: None,
         };
@@ -429,6 +466,17 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
             );
             plugin.stop_worker();
             plugin.passthrough = true;
+        }
+        #[cfg(feature = "dbus")]
+        if !plugin.passthrough {
+            if let Some(rx) = plugin.metrics_rx.take() {
+                plugin.metrics_dbus = Some(spawn_instance_dbus(
+                    rx,
+                    plugin.watch.clone(),
+                    channels as u32,
+                    plugin.id.clone(),
+                ));
+            }
         }
         plugin
     }
@@ -703,6 +751,13 @@ impl DfPlugin {
                 log::error!("DF {} | Worker thread panicked", self.id);
             }
         }
+        // The worker held the metrics sender: the instance thread sees the channel close.
+        #[cfg(feature = "dbus")]
+        if let Some(h) = self.metrics_dbus.take() {
+            if h.join().is_err() {
+                log::error!("DF {} | D-Bus instance thread panicked", self.id);
+            }
+        }
     }
 }
 
@@ -764,6 +819,123 @@ fn get_dbus_worker(
         zbus::block_on(con.release_name(DBUS_NAME)).expect("Failed to release dbus name");
         log::debug!("{id} | Got done notification. Releasing dbus name");
     }
+}
+
+#[cfg(feature = "dbus")]
+const INSTANCE_PATH: &str = "/org/deepfilter/DeepFilterLadspa/Instance";
+#[cfg(feature = "dbus")]
+const INSTANCE_IFACE: &str = "org.deepfilter.DeepFilterLadspa.Instance";
+
+/// Per plugin instance on D-Bus, under its own name
+/// `org.deepfilter.DeepFilterLadspa.Instance.I<pid>_<id>`: properties to identify it, `Watch`
+/// to start (or extend) live metrics, and the `Metrics` signal.
+#[cfg(feature = "dbus")]
+struct DfDbusInstance {
+    watch: Arc<Watch>,
+    channels: u32,
+    id: String,
+}
+
+#[cfg(feature = "dbus")]
+#[interface(name = "org.deepfilter.DeepFilterLadspa.Instance")]
+impl DfDbusInstance {
+    /// Collect and emit metrics for the next `seconds` seconds (at most 60); call it again to
+    /// keep them coming.
+    fn watch(&self, seconds: u32) {
+        self.watch.extend(seconds);
+    }
+    #[zbus(property)]
+    fn pid(&self) -> u32 {
+        std::process::id()
+    }
+    #[zbus(property)]
+    fn channels(&self) -> u32 {
+        self.channels
+    }
+    #[zbus(property)]
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+    /// Frames the model looks ahead (adds 10 ms of latency each).
+    #[zbus(property)]
+    fn model(&self) -> String {
+        if cfg!(feature = "default-model-ll") {
+            "DeepFilterNet3 low latency".into()
+        } else {
+            "DeepFilterNet3".into()
+        }
+    }
+}
+
+/// Serves `DfDbusInstance` and emits the worker's metrics as the `Metrics` signal:
+/// (u frames, au frames per stage [silence, bypass, noise only, clean, ERB, ERB+DF],
+///  d mean SNR dB (NaN if the network did not run), d input peak dBFS, d input RMS dBFS,
+///  d output peak dBFS, d output RMS dBFS, d mean / d max processing time ms,
+///  u output underrun samples, u dropped input frames).
+/// Ends when the worker drops its sender.
+#[cfg(feature = "dbus")]
+fn spawn_instance_dbus(
+    rx: Receiver<Metrics>,
+    watch: Arc<Watch>,
+    channels: u32,
+    id: String,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("df-dbus-metrics".into())
+        .spawn(move || {
+            let name = format!(
+                "org.deepfilter.DeepFilterLadspa.Instance.I{}_{}",
+                std::process::id(),
+                id
+            );
+            let iface = DfDbusInstance {
+                watch,
+                channels,
+                id: id.clone(),
+            };
+            let con = zbus::block_on(
+                zbus::connection::Builder::session()
+                    .name(name.as_str())
+                    .serve_at(INSTANCE_PATH, iface)
+                    .build(),
+            );
+            let con = match con {
+                Ok(con) => Some(con),
+                Err(e) => {
+                    log::warn!("DF {id} | No live metrics over D-Bus: {e}");
+                    None
+                }
+            };
+            // Without a connection the lease is never extended, so nothing arrives here; the
+            // loop still ends when the worker exits.
+            while let Ok(m) = rx.recv() {
+                let Some(con) = con.as_ref() else { continue };
+                let body = (
+                    m.frames,
+                    m.stage_counts.to_vec(),
+                    m.lsnr_db(),
+                    m.in_peak_db(),
+                    m.in_rms_db(),
+                    m.out_peak_db(),
+                    m.out_rms_db(),
+                    m.proc_ms_avg(),
+                    m.proc_ms_max as f64,
+                    m.underrun_samples,
+                    m.dropped_frames,
+                );
+                if let Err(e) = zbus::block_on(con.emit_signal(
+                    None::<&str>,
+                    INSTANCE_PATH,
+                    INSTANCE_IFACE,
+                    "Metrics",
+                    &body,
+                )) {
+                    log::debug!("DF {id} | Emitting metrics failed: {e}");
+                }
+            }
+            log::debug!("DF {id} | D-Bus instance thread exiting");
+        })
+        .expect("Failed to spawn D-Bus instance thread")
 }
 
 #[cfg(feature = "dbus")]
@@ -1100,6 +1272,35 @@ mod tests {
                 (1 + frames) * 480,
                 "buffer frames {frames}"
             );
+        }
+    }
+
+    /// While watched, the worker reports a summary every 10 frames; without a lease nothing.
+    #[test]
+    fn metrics_only_while_watched() {
+        let _serial = serial();
+        let mut plugin = new_df_plugin(1, 48000);
+        plugin.activate();
+        let rx = plugin.metrics_rx.take().expect("metrics receiver");
+        let (_, _) = run_mono(&mut plugin, 480, 30, 30);
+        assert!(rx.try_recv().is_err(), "metrics without a lease");
+
+        plugin.watch.extend(5);
+        let (allocs, _) = run_mono(&mut plugin, 480, 50, 50);
+        assert_eq!(allocs, 0, "run() allocated memory while watched");
+        thread::sleep(Duration::from_millis(100));
+        let all: Vec<Metrics> = rx.try_iter().collect();
+        assert!(all.len() >= 3, "only {} summaries", all.len());
+        for m in &all {
+            assert_eq!(m.frames, METRICS_FRAMES);
+            assert_eq!(m.stage_counts.iter().sum::<u32>(), METRICS_FRAMES);
+            // Test signal: noise in [-0.5, 0.5) -> peak about -6 dBFS
+            assert!(
+                m.in_peak_db() > -7. && m.in_peak_db() <= 0.,
+                "{:?}",
+                m.in_peak_db()
+            );
+            assert!(m.out_rms_db().is_finite() && m.proc_ms_avg() > 0.);
         }
     }
 

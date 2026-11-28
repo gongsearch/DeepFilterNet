@@ -190,6 +190,29 @@ impl Default for RuntimeParams {
 
 pub type TractModel = TypedSimpleState;
 
+/// What `DfTract::process` did with the last frame (for monitoring, see `DfTract::last_stage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Stage {
+    /// Digital silence for more than 5 frames: the network is skipped, output is zero.
+    #[default]
+    Silence = 0,
+    /// Attenuation limit 0 dB: the input is passed through unprocessed.
+    Bypass = 1,
+    /// LSNR below `min_db_thresh`: only noise, the frame is muted (zero mask).
+    NoiseOnly = 2,
+    /// LSNR above `max_db_erb_thresh`: clean speech, passed through unprocessed.
+    Clean = 3,
+    /// LSNR above `max_db_df_thresh`: only the ERB stage runs.
+    Erb = 4,
+    /// Full processing: ERB stage and deep filter.
+    ErbDf = 5,
+}
+
+impl Stage {
+    pub const COUNT: usize = 6;
+}
+
 /// ERB gains of one frame, as decided by the LSNR thresholds.
 enum Gains {
     Mask(Tensor), // Estimated by the ERB decoder
@@ -232,6 +255,7 @@ pub struct DfTract {
     rolling_spec_buf_x: VecDeque<Tensor>, // Noisy spec buf
     synth_buf: Vec<Complex32>, // Scratch spectrum for synthesis (which modifies its input)
     skip_counter: usize,  // Consecutive frames with low RMS; > 5 skips the network
+    pub last_stage: Stage, // What process() did with the last frame
     clip_frames: usize,   // Frames with possible clipping since the last warning
     clip_log_holdoff: usize, // Frames until the next clipping warning may be logged
 }
@@ -368,6 +392,7 @@ impl DfTract {
             post_filter: rp.post_filter,
             post_filter_beta: rp.post_filter_beta,
             skip_counter: 0,
+            last_stage: Stage::Silence,
             clip_frames: 0,
             clip_log_holdoff: 0,
         };
@@ -496,6 +521,12 @@ impl DfTract {
         let emb = enc_emb.pop().unwrap();
 
         let (apply_gains, apply_gain_zeros, apply_df) = self.apply_stages(lsnr);
+        self.last_stage = match (apply_gains, apply_gain_zeros, apply_df) {
+            (true, _, true) => Stage::ErbDf,
+            (true, _, false) => Stage::Erb,
+            (false, true, _) => Stage::NoiseOnly,
+            (false, false, _) => Stage::Clean,
+        };
 
         log::trace!(
             "Enhancing frame with lsnr {:>5.1} dB. Applying stage 1: {} and stage 2: {}.",
@@ -551,6 +582,7 @@ impl DfTract {
         self.clip_log_holdoff = self.clip_log_holdoff.saturating_sub(1);
         if self.skip_counter > 5 {
             enh.fill(0.);
+            self.last_stage = Stage::Silence;
             return Ok(-15.);
         }
         if max_a > 0.9999 {
@@ -589,6 +621,7 @@ impl DfTract {
         self.rolling_spec_buf_x.push_back(buf_x);
         if self.atten_lim.unwrap_or_default() == 1. {
             enh.assign(&noisy);
+            self.last_stage = Stage::Bypass;
             return Ok(35.);
         }
 
@@ -1150,6 +1183,7 @@ mod tests {
             );
             if i > 5 {
                 assert_eq!(lsnr, -15., "network still running on silence in frame {i}");
+                assert_eq!(m.last_stage, Stage::Silence);
             }
         }
         // A tone with some noise: processing must resume with finite output
@@ -1166,5 +1200,6 @@ mod tests {
             assert!(out.iter().all(|x| x.is_finite()));
         }
         assert_ne!(lsnr, -15., "network did not resume after silence");
+        assert_ne!(m.last_stage, Stage::Silence);
     }
 }

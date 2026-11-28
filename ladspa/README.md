@@ -47,3 +47,36 @@ More information about Pipewire filter chain can be found in the [Pipewire wiki]
 
 
 ## D-Bus
+
+Built with the Cargo feature `dbus` (as in this fork's releases and `./compile.sh`), the plugin
+offers two D-Bus interfaces on the session bus:
+
+- **Controls** (one instance per session, the first one that gets the name):
+  `org.deepfilter.DeepFilterLadspa` at `/org/deepfilter/DeepFilterLadspa` with the methods
+  `AttenLim(u)`, `PfBeta(d)`, `MinProcessingThresh(i)`, `MaxErbThresh(i)`, `MaxDfThresh(i)`.
+- **Live metrics** (every instance): the name `org.deepfilter.DeepFilterLadspa.Instance.I<pid>_<id>`,
+  object `/org/deepfilter/DeepFilterLadspa/Instance`, interface
+  `org.deepfilter.DeepFilterLadspa.Instance`:
+  - properties `Pid` (u, the host process), `Channels` (u), `Id` (s), `Model` (s);
+  - method `Watch(u seconds)`: collect metrics for the next seconds (at most 60). Call it again to
+    keep them coming. Without a lease nothing is collected.
+  - signal `Metrics`, 10 times per second while watched:
+    `(u frames, au frames_per_stage, d snr_db, d in_peak_dbfs, d in_rms_dbfs, d out_peak_dbfs,
+    d out_rms_dbfs, d proc_ms_avg, d proc_ms_max, u underrun_samples, u dropped_frames)`.
+    The stages are `[silence, bypass, noise only, clean speech, ERB only, ERB + deep filter]`;
+    `snr_db` is the model's SNR estimate, NaN if the network did not run.
+
+  The audio thread is not involved. The worker thread adds about 2 µs per 10 ms frame while
+  watched, and hands a summary every 100 ms to a separate D-Bus thread through a bounded,
+  non-blocking channel; if that thread falls behind, summaries are dropped and the audio is not
+  affected.
+
+  ```sh
+  busctl --user list | grep DeepFilterLadspa.Instance
+  busctl --user call <name> /org/deepfilter/DeepFilterLadspa/Instance \
+      org.deepfilter.DeepFilterLadspa.Instance Watch u 5
+  dbus-monitor "type='signal',interface='org.deepfilter.DeepFilterLadspa.Instance'"
+  ```
+
+[DeepFilter Tray](../tray/README.md) uses both: the controls through PipeWire, the metrics for its
+live view and speech indicator.
