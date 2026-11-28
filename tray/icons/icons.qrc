@@ -1,0 +1,6 @@
+<!DOCTYPE RCC><RCC version="1.0">
+<qresource prefix="/icons">
+    <file>deepfilter-tray.svg</file>
+    <file>deepfilter-tray-bypass.svg</file>
+</qresource>
+</RCC>

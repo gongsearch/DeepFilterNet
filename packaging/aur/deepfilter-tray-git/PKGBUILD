@@ -1,0 +1,30 @@
+# Maintainer: gongsearch <66825717+gongsearch@users.noreply.github.com>
+pkgname=deepfilter-tray-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc="KDE system tray app to live-tune the DeepFilterNet noise suppression in PipeWire filter chains"
+arch=('x86_64' 'aarch64' 'armv7h')
+url="https://github.com/gongsearch/DeepFilterNet"
+license=('MIT OR Apache-2.0')
+depends=('qt6-base' 'kstatusnotifieritem' 'libpipewire')
+makedepends=('git' 'cmake' 'extra-cmake-modules')
+optdepends=('deepfilternet-ladspa-bin: the DeepFilter LADSPA plugin (or deepfilternet-ladspa-git)')
+provides=('deepfilter-tray')
+conflicts=('deepfilter-tray')
+source=("deepfilternet::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd deepfilternet
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cmake -B build -S deepfilternet/tray -DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}" deepfilternet/LICENSE-MIT deepfilternet/LICENSE-APACHE
+}

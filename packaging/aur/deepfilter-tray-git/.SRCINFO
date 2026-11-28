@@ -1,0 +1,22 @@
+pkgbase = deepfilter-tray-git
+	pkgdesc = KDE system tray app to live-tune the DeepFilterNet noise suppression in PipeWire filter chains
+	pkgver = r0.0000000
+	pkgrel = 1
+	url = https://github.com/gongsearch/DeepFilterNet
+	arch = x86_64
+	arch = aarch64
+	arch = armv7h
+	license = MIT OR Apache-2.0
+	makedepends = git
+	makedepends = cmake
+	makedepends = extra-cmake-modules
+	depends = qt6-base
+	depends = kstatusnotifieritem
+	depends = libpipewire
+	optdepends = deepfilternet-ladspa-bin: the DeepFilter LADSPA plugin (or deepfilternet-ladspa-git)
+	provides = deepfilter-tray
+	conflicts = deepfilter-tray
+	source = deepfilternet::git+https://github.com/gongsearch/DeepFilterNet.git
+	sha256sums = SKIP
+
+pkgname = deepfilter-tray-git

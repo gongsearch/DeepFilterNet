@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DeepFilter Tray
+GenericName=Noise suppression tuner
+Comment=Live-tune the DeepFilterNet noise suppression of PipeWire filter chains
+Exec=deepfilter-tray
+Icon=deepfilter-tray
+Categories=AudioVideo;Audio;Qt;KDE;
+Keywords=noise;suppression;microphone;pipewire;deepfilter;
+StartupNotify=false
+X-KDE-StartupNotify=false

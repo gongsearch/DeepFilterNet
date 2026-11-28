@@ -57,9 +57,11 @@ and the training code are unchanged. Prebuilt plugins are on the
 - `compile.sh` builds the plugin for the local CPU (`target-cpu=native`) with the normal DFN3 model
   (`MODEL=ll ./compile.sh` builds the low latency model). It installs the plugin to
   `~/.local/lib/ladspa/`.
+- [`tray/`](tray/README.md): DeepFilter Tray, a KDE system tray app to live-tune the plugin's
+  controls in running PipeWire filter chains (also `deepfilter-tray --list` / `--set`).
 - Arch Linux packages in `packaging/aur/`: `deepfilternet-ladspa-bin` (the prebuilt release
   plugin) and `deepfilternet-ladspa-git` (built from `main`, `_model=ll makepkg` for the low
-  latency model). Both install `/usr/lib/ladspa/libdeep_filter_ladspa.so` and conflict with other
+  latency model), plus `deepfilter-tray-git` for the tray app. Both install `/usr/lib/ladspa/libdeep_filter_ladspa.so` and conflict with other
   packages providing `libdeep_filter_ladspa`. `packaging/aur/update-bin.sh <tag>` updates the -bin
   package to a new release.
 - Release builds use `codegen-units = 1`.
