@@ -19,6 +19,8 @@ struct DfChain {
     QString nodeName;    // node.name, stable across restarts (used for saved settings)
     QString description; // node.description or node.name
     QString configName;  // config.name of the process that owns the node (e.g. filter-chain.conf)
+    quint32 pid = 0;     // process that runs the filter chain (matches the plugin's D-Bus Pid)
+    int channels = 0;    // audio.channels of the node, 0 if unknown
     QMap<QString, double> values; // port name -> current value
 
     QString key() const { return nodeName + QLatin1Char('/') + prefix; }

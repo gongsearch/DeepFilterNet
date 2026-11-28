@@ -24,6 +24,7 @@ struct PwControl::Node {
     QString name;
     QString description;
     quint32 clientId = SPA_ID_INVALID;
+    int channels = 0;
     bool subscribed = false;
     QHash<QString, QMap<QString, double>> chains; // prefix -> values (last seen)
 };
@@ -34,6 +35,7 @@ struct PwControl::Client {
     spa_hook clientListener{};
     spa_hook proxyListener{};
     QString configName;
+    quint32 pid = 0;
 };
 
 namespace
@@ -123,6 +125,7 @@ struct PwCallbacks {
             if (n->description.isEmpty()) {
                 n->description = n->name;
             }
+            n->channels = propString(info->props, PW_KEY_AUDIO_CHANNELS).toInt();
             bool ok = false;
             const quint32 cid = propString(info->props, PW_KEY_CLIENT_ID).toUInt(&ok);
             if (ok) {
@@ -172,6 +175,10 @@ struct PwCallbacks {
         auto *c = static_cast<PwControl::Client *>(data);
         if (info->change_mask & PW_CLIENT_CHANGE_MASK_PROPS) {
             c->configName = propString(info->props, "config.name");
+            c->pid = propString(info->props, PW_KEY_APP_PROCESS_ID).toUInt();
+            if (c->pid == 0) {
+                c->pid = propString(info->props, PW_KEY_SEC_PID).toUInt();
+            }
         }
     }
 
@@ -437,7 +444,9 @@ void PwControl::nodeParams(Node *node, const QHash<QString, QMap<QString, double
         c.description = node->description;
         if (const Client *cl = m_clients.value(node->clientId)) {
             c.configName = cl->configName;
+            c.pid = cl->pid;
         }
+        c.channels = node->channels;
         c.values = it.value();
         chains.append(c);
     }

@@ -12,7 +12,7 @@ include(KDECMakeSettings)
 include(KDECompilerSettings NO_POLICY_SCOPE)
 include(FeatureSummary)
 
-find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Core Gui Widgets Svg)
+find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Core Gui Widgets Svg DBus)
 set(CMAKE_AUTORCC ON)
 find_package(KF6StatusNotifierItem ${KF_MIN_VERSION} REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -24,6 +24,8 @@ add_executable(deepfilter-tray
     src/configwriter.cpp
     src/presets.cpp
     src/controls.cpp
+    src/livewidgets.cpp
+    src/metricsclient.cpp
     src/pwcontrol.cpp
     src/tunerwindow.cpp
     icons/icons.qrc
@@ -31,13 +33,14 @@ add_executable(deepfilter-tray
 target_compile_definitions(deepfilter-tray PRIVATE DFTRAY_VERSION="${PROJECT_VERSION}")
 target_link_libraries(deepfilter-tray PRIVATE
     Qt6::Widgets
+    Qt6::DBus
     KF6::StatusNotifierItem
     PkgConfig::PIPEWIRE
 )
 
 install(TARGETS deepfilter-tray ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
 install(FILES io.github.gongsearch.DeepFilterTray.desktop DESTINATION ${KDE_INSTALL_APPDIR})
-install(FILES icons/deepfilter-tray.svg icons/deepfilter-tray-bypass.svg
+install(FILES icons/deepfilter-tray.svg icons/deepfilter-tray-bypass.svg icons/deepfilter-tray-speech.svg
         DESTINATION ${KDE_INSTALL_ICONDIR}/hicolor/scalable/apps)
 
 if (BUILD_TESTING)

@@ -28,6 +28,14 @@ PipeWire filter chain (for example the virtual noise-free microphone from
   backup (`<file>.bak-<date>-<time>`) and reads the file back through `pw-config` to check it.
   Files outside your home (e.g. `/usr/share/pipewire`) are not changed; copy the configuration to
   `~/.config/pipewire/filter-chain.conf.d/` first.
+- **Live view** (plugin 0.5.7-3 or newer, built with D-Bus): input and output level of the plugin,
+  the reduction, the model's estimated SNR (an orange marker under the three threshold sliders),
+  what the plugin did in the last 100 ms (silence, noise only = muted, clean speech = passed,
+  ERB stage only, ERB + deep filter) with the threshold that decided it in bold, the CPU time per
+  frame and output underruns. So you can see whether a setting changes anything.
+- **Speech indicator**: the tray icon's sparkle lights up while the estimated SNR shows speech
+  (switch it off in the tray menu). Live values are only requested from the plugin while the
+  window is open or the indicator is on; the plugin collects nothing otherwise.
 - *Start at login* in the tray menu.
 
 The values are set the same way as with
@@ -46,13 +54,15 @@ deepfilter-tray --preset "Calls"                         # apply a preset
 deepfilter-tray --preset "Calls" --write-config --dry-run  # show what would be written
 deepfilter-tray --write-config                           # write the live values to the config file
 deepfilter-tray --screenshot window.png                  # render the window (only the window) to a PNG
+deepfilter-tray --filter deepfilter_mono_input            # open with this filter selected (node.name)
 ```
 
 EasyEffects hosts the plugin itself, not as a PipeWire filter chain; use its own controls there.
 
 ## Build
 
-Needs Qt 6, KDE Frameworks 6 (KStatusNotifierItem, extra-cmake-modules) and libpipewire 0.3.
+Needs Qt 6 (Widgets, D-Bus, SVG), KDE Frameworks 6 (KStatusNotifierItem, extra-cmake-modules) and
+libpipewire 0.3.
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=~/.local

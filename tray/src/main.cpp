@@ -1,6 +1,7 @@
 // DeepFilter Tray: live tuning of the DeepFilter LADSPA plugin in PipeWire filter chains.
 #include "configvalues.h"
 #include "configwriter.h"
+#include "metricsclient.h"
 #include "presets.h"
 #include "pwcontrol.h"
 #include "tunerwindow.h"
@@ -10,9 +11,11 @@
 #include <QAction>
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QMenu>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
 
@@ -88,6 +91,9 @@ int main(int argc, char **argv)
                                QStringLiteral("Render the window (only the window, no desktop) to a PNG file, then exit."),
                                QStringLiteral("file"));
     parser.addOption(shotOpt);
+    QCommandLineOption filterOpt(QStringLiteral("filter"), QStringLiteral("Show this filter (its node.name, see --list) in the window."),
+                                 QStringLiteral("node.name"));
+    parser.addOption(filterOpt);
     parser.addOption(presetsOpt);
     parser.addOption(writeOpt);
     parser.addOption(dryOpt);
@@ -204,7 +210,12 @@ int main(int argc, char **argv)
         return app.exec();
     }
 
-    TunerWindow window(&pw);
+    MetricsClient metrics;
+    TunerWindow window(&pw, &metrics);
+    window.setWindowIcon(appIcon());
+    if (parser.isSet(filterOpt)) {
+        window.preferFilter(parser.value(filterOpt));
+    }
 
     KStatusNotifierItem sni(QStringLiteral("deepfilter-tray"));
     sni.setCategory(KStatusNotifierItem::Hardware);
@@ -229,6 +240,9 @@ int main(int argc, char **argv)
     auto *bypass = menu->addAction(QStringLiteral("Bypass noise reduction"));
     bypass->setCheckable(true);
     QObject::connect(bypass, &QAction::triggered, &window, [&window](bool on) { window.setBypassed(on); });
+    auto *speechAction = menu->addAction(QStringLiteral("Show speech activity on the icon"));
+    speechAction->setCheckable(true);
+    speechAction->setChecked(QSettings().value(QStringLiteral("speechIndicator"), true).toBool());
     auto *presetMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("bookmarks")), QStringLiteral("Presets"));
     QObject::connect(presetMenu, &QMenu::aboutToShow, presetMenu, [presetMenu, &window] {
         presetMenu->clear();
@@ -255,30 +269,58 @@ int main(int argc, char **argv)
         }
     });
 
+    qint64 lastTooltip = 0;
     auto updateStatus = [&] {
         const bool any = window.hasChains();
         const bool off = window.bypassed();
+        const bool speech = speechAction->isChecked() && window.speaking() && !off;
         sni.setStatus(any ? KStatusNotifierItem::Active : KStatusNotifierItem::Passive);
         // Installed icons are themed (Plasma recolours them); the built-in copies are the fallback.
-        const QString name = off ? QStringLiteral("deepfilter-tray-bypass") : QStringLiteral("deepfilter-tray");
+        const QString name = off ? QStringLiteral("deepfilter-tray-bypass")
+                                 : speech ? QStringLiteral("deepfilter-tray-speech")
+                                          : QStringLiteral("deepfilter-tray");
         if (QIcon::hasThemeIcon(name)) {
             sni.setIconByName(name);
         } else {
             sni.setIconByPixmap(QIcon(QStringLiteral(":/icons/") + name + QStringLiteral(".svg")));
         }
-        sni.setToolTip(appIcon(), QStringLiteral("DeepFilter noise suppression"), window.statusText());
+        QString tip = window.statusText();
+        const QString live = window.liveText();
+        if (!live.isEmpty()) {
+            tip += QStringLiteral("<br>Live: ") + live;
+        }
+        sni.setToolTip(appIcon(), QStringLiteral("DeepFilter noise suppression"), tip);
+        lastTooltip = QDateTime::currentMSecsSinceEpoch();
         bypass->setEnabled(any);
         bypass->setChecked(off);
     };
+    // Live values are only requested from the plugin while something shows them.
+    auto updateWatching = [&] {
+        metrics.setActive(window.isVisible() || speechAction->isChecked());
+    };
+    QObject::connect(&window, &TunerWindow::visibilityChanged, &metrics, updateWatching);
+    QObject::connect(speechAction, &QAction::toggled, speechAction, [&](bool on) {
+        QSettings().setValue(QStringLiteral("speechIndicator"), on);
+        updateWatching();
+        updateStatus();
+    });
+    QObject::connect(&window, &TunerWindow::speakingChanged, &sni, updateStatus);
+    // Refresh the live line of the tooltip about once a second.
+    QObject::connect(&metrics, &MetricsClient::metrics, &sni, [&] {
+        if (QDateTime::currentMSecsSinceEpoch() - lastTooltip > 1000) {
+            updateStatus();
+        }
+    });
+    updateWatching();
     QObject::connect(&window, &TunerWindow::statusChanged, &sni, updateStatus);
     updateStatus();
 
     pw.start();
     if (parser.isSet(shotOpt)) {
         const QString file = parser.value(shotOpt);
-        QTimer::singleShot(1000, &app, [&window, &app, file] {
+        QTimer::singleShot(1000, &app, [&window, &app, &parser, &filterOpt, file] {
             window.show();
-            QTimer::singleShot(500, &app, [&window, &app, file] {
+            QTimer::singleShot(parser.isSet(filterOpt) ? 3000 : 500, &app, [&window, &app, file] {
                 app.exit(window.grab().save(file, "PNG") ? 0 : 1);
             });
         });

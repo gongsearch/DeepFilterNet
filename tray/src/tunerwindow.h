@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metricsclient.h"
 #include "pwcontrol.h"
 
 #include <QHash>
@@ -14,13 +15,17 @@ class QLabel;
 class QPushButton;
 class QSlider;
 class QTimer;
+class QGroupBox;
+class LevelMeter;
+class StageBar;
+class MarkerSlider;
 struct ControlInfo;
 
 class TunerWindow : public QWidget
 {
     Q_OBJECT
 public:
-    explicit TunerWindow(PwControl *pw, QWidget *parent = nullptr);
+    TunerWindow(PwControl *pw, MetricsClient *metrics, QWidget *parent = nullptr);
 
     bool hasChains() const { return !m_chains.isEmpty(); }
     QString statusText() const;
@@ -28,15 +33,28 @@ public:
     void setBypassed(bool on);
     QString currentPreset() const; // preset matching the current values, or ""
     void applyPreset(const QString &name);
+    void preferFilter(const QString &nodeName); // show this filter when it appears
+
+    // Speech seen in the current filter's live metrics within the last 400 ms.
+    bool speaking() const;
+    QString liveText() const; // one line for the tooltip, empty without live values
 
 Q_SIGNALS:
     void statusChanged();
+    void visibilityChanged(bool visible);
+    void speakingChanged(bool speaking);
+
+protected:
+    void showEvent(QShowEvent *e) override;
+    void hideEvent(QHideEvent *e) override;
 
 private:
     struct Row {
         const ControlInfo *info;
         QSlider *slider;
         QDoubleSpinBox *spin;
+        QLabel *label;
+        MarkerSlider *marker; // threshold sliders: shows the current SNR, else nullptr
     };
 
     void onChainChanged(const DfChain &chain);
@@ -54,10 +72,27 @@ private:
     void savePresetAs();
     void deletePreset();
     void writeToConfig();
+    void onMetrics(const DfInstance &instance, const DfMetrics &m);
+    void clearLive();
 
     PwControl *m_pw;
+    MetricsClient *m_metrics;
+    QGroupBox *m_liveBox;
+    LevelMeter *m_inMeter;
+    LevelMeter *m_outMeter;
+    QLabel *m_inLabel;
+    QLabel *m_outLabel;
+    StageBar *m_stageBar;
+    QLabel *m_stageLabel;
+    QLabel *m_liveInfo;
+    QTimer *m_staleTimer;
+    qint64 m_lastMetricsMs = 0;
+    qint64 m_lastSpeechMs = 0;
+    bool m_speaking = false;
+    DfMetrics m_last;
     QList<DfChain> m_chains;
     QString m_currentKey;
+    QString m_preferredNode;
     QHash<QString, QMap<QString, double>> m_pending; // chain key -> values not sent yet
     QHash<QString, double> m_bypassRestore;          // chain key -> attenuation before bypass
     QTimer *m_sendTimer;

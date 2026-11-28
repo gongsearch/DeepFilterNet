@@ -3,12 +3,15 @@
 #include "configvalues.h"
 #include "configwriter.h"
 #include "controls.h"
+#include "livewidgets.h"
 #include "presets.h"
 
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QDateTime>
 #include <QFileInfo>
+#include <QGroupBox>
 #include <QLineEdit>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -42,11 +45,61 @@ QString latencyText(double frames)
 }
 } // namespace
 
-TunerWindow::TunerWindow(PwControl *pw, QWidget *parent)
+namespace
+{
+bool isThreshold(const QString &port)
+{
+    return port.contains(QStringLiteral("threshold"));
+}
+
+// The control whose threshold decided the stage, or "" (see the plugin's apply_stages).
+QString decidingPort(int stage)
+{
+    switch (stage) {
+    case DfMetrics::NoiseOnly:
+        return QStringLiteral("Min processing threshold (dB)");
+    case DfMetrics::Clean:
+        return QStringLiteral("Max ERB processing threshold (dB)");
+    case DfMetrics::Erb:
+        return QStringLiteral("Max DF processing threshold (dB)");
+    case DfMetrics::Bypass:
+        return kAttenLimPort;
+    default:
+        return QString();
+    }
+}
+
+QString stageText(int stage)
+{
+    switch (stage) {
+    case DfMetrics::Silence:
+        return QStringLiteral("Silence: network paused");
+    case DfMetrics::Bypass:
+        return QStringLiteral("Bypass: passed unprocessed");
+    case DfMetrics::NoiseOnly:
+        return QStringLiteral("Noise only: muted");
+    case DfMetrics::Clean:
+        return QStringLiteral("Clean speech: passed unprocessed");
+    case DfMetrics::Erb:
+        return QStringLiteral("Processed: ERB stage only");
+    default:
+        return QStringLiteral("Processed: ERB + deep filter");
+    }
+}
+
+QString dbText(double db)
+{
+    return db <= -119. ? QStringLiteral("-inf") : QString::number(db, 'f', 0);
+}
+} // namespace
+
+TunerWindow::TunerWindow(PwControl *pw, MetricsClient *metrics, QWidget *parent)
     : QWidget(parent)
     , m_pw(pw)
+    , m_metrics(metrics)
     , m_sendTimer(new QTimer(this))
 {
+    m_staleTimer = new QTimer(this);
     auto *layout = new QVBoxLayout(this);
 
     auto *top = new QGridLayout;
@@ -80,7 +133,8 @@ TunerWindow::TunerWindow(PwControl *pw, QWidget *parent)
     for (const ControlInfo &c : deepFilterControls()) {
         auto *label = new QLabel(c.label);
         label->setToolTip(c.help);
-        auto *slider = new QSlider(Qt::Horizontal);
+        MarkerSlider *marker = isThreshold(c.port) ? new MarkerSlider(Qt::Horizontal) : nullptr;
+        QSlider *slider = marker ? marker : new QSlider(Qt::Horizontal);
         slider->setRange(0, toSlider(c, c.max));
         slider->setMinimumWidth(220);
         slider->setToolTip(c.help);
@@ -92,7 +146,7 @@ TunerWindow::TunerWindow(PwControl *pw, QWidget *parent)
         grid->addWidget(label, row, 0);
         grid->addWidget(slider, row, 1);
         grid->addWidget(spin, row, 2);
-        m_rows.append({&c, slider, spin});
+        m_rows.append({&c, slider, spin, label, marker});
         const ControlInfo *info = &c;
         connect(slider, &QSlider::valueChanged, this, [this, spin, info](int s) {
             if (m_updating) {
@@ -119,6 +173,55 @@ TunerWindow::TunerWindow(PwControl *pw, QWidget *parent)
     m_latencyLabel->setEnabled(false);
     grid->addWidget(m_latencyLabel, row++, 1, 1, 2);
     layout->addWidget(m_controlsBox);
+
+    m_liveBox = new QGroupBox(QStringLiteral("Live"));
+    auto *live = new QGridLayout(m_liveBox);
+    m_inMeter = new LevelMeter;
+    m_outMeter = new LevelMeter;
+    m_inLabel = new QLabel;
+    m_outLabel = new QLabel;
+    m_stageBar = new StageBar;
+    m_stageLabel = new QLabel;
+    m_liveInfo = new QLabel;
+    m_liveInfo->setWordWrap(true);
+    for (QLabel *l : {m_inLabel, m_outLabel}) {
+        l->setMinimumWidth(l->fontMetrics().horizontalAdvance(QStringLiteral("-120 / -120 dBFS")));
+    }
+    auto *inName = new QLabel(QStringLiteral("DeepFilter input"));
+    inName->setToolTip(QStringLiteral("Level going into the plugin: RMS bar, peak line (-60 ... 0 dBFS)."));
+    auto *outName = new QLabel(QStringLiteral("DeepFilter output"));
+    outName->setToolTip(QStringLiteral("Level coming out of the plugin."));
+    auto *stageName = new QLabel(QStringLiteral("Processing"));
+    stageName->setToolTip(QStringLiteral(
+        "What the plugin did in the last 100 ms. Grey: silence or bypass, red: noise only (muted), light blue: "
+        "clean speech (passed unprocessed), blue: ERB stage only, green: ERB + deep filter. The orange marker under the threshold sliders "
+        "is the current estimated SNR; the threshold that decides is shown in bold."));
+    live->addWidget(inName, 0, 0);
+    live->addWidget(m_inMeter, 0, 1);
+    live->addWidget(m_inLabel, 0, 2);
+    live->addWidget(outName, 1, 0);
+    live->addWidget(m_outMeter, 1, 1);
+    live->addWidget(m_outLabel, 1, 2);
+    live->addWidget(stageName, 2, 0);
+    live->addWidget(m_stageBar, 2, 1);
+    live->addWidget(m_stageLabel, 2, 2);
+    live->addWidget(m_liveInfo, 3, 0, 1, 3);
+    live->setColumnStretch(1, 1);
+    layout->addWidget(m_liveBox);
+    connect(m_metrics, &MetricsClient::metrics, this, &TunerWindow::onMetrics);
+    m_staleTimer->setInterval(500);
+    connect(m_staleTimer, &QTimer::timeout, this, [this] {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (m_speaking && now - m_lastSpeechMs > 400) {
+            m_speaking = false;
+            Q_EMIT speakingChanged(false);
+        }
+        if (now - m_lastMetricsMs > 1500) {
+            clearLive();
+        }
+    });
+    m_staleTimer->start();
+    clearLive();
 
     m_bypass = new QCheckBox(QStringLiteral("Bypass (no noise reduction)"));
     connect(m_bypass, &QCheckBox::toggled, this, [this](bool on) {
@@ -219,7 +322,7 @@ void TunerWindow::onChainChanged(const DfChain &chain)
     if (isNew) {
         m_chains.append(chain);
         existing = &m_chains.last();
-        if (m_currentKey.isEmpty()) {
+        if (m_currentKey.isEmpty() || (!m_preferredNode.isEmpty() && chain.nodeName == m_preferredNode)) {
             m_currentKey = chain.key();
         }
         rebuildChainCombo();
@@ -416,6 +519,11 @@ void TunerWindow::applyPreset(const QString &name)
     }
 }
 
+void TunerWindow::preferFilter(const QString &nodeName)
+{
+    m_preferredNode = nodeName;
+}
+
 void TunerWindow::applyDefaults()
 {
     QMap<QString, double> values;
@@ -540,6 +648,105 @@ void TunerWindow::writeToConfig()
                              QStringLiteral("Saved to %1 (backup: %2). The values are already active and will be used at every start "
                                             "of the filter chain.")
                                  .arg(edit.file, QFileInfo(backup).fileName()));
+}
+
+void TunerWindow::showEvent(QShowEvent *e)
+{
+    QWidget::showEvent(e);
+    Q_EMIT visibilityChanged(true);
+}
+
+void TunerWindow::hideEvent(QHideEvent *e)
+{
+    QWidget::hideEvent(e);
+    Q_EMIT visibilityChanged(false);
+}
+
+bool TunerWindow::speaking() const
+{
+    return m_speaking;
+}
+
+void TunerWindow::clearLive()
+{
+    m_inMeter->setLevels(qQNaN(), qQNaN());
+    m_outMeter->setLevels(qQNaN(), qQNaN());
+    m_stageBar->setCounts({});
+    m_inLabel->clear();
+    m_outLabel->clear();
+    m_stageLabel->clear();
+    for (const Row &r : std::as_const(m_rows)) {
+        if (r.marker) {
+            r.marker->setMarker(qQNaN());
+        }
+        QFont f = r.label->font();
+        f.setBold(false);
+        r.label->setFont(f);
+    }
+    m_last = DfMetrics();
+    m_liveInfo->setText(m_metrics->isActive()
+                            ? QStringLiteral("No live values. They need the plugin 0.5.7-3 or newer built with D-Bus, and "
+                                             "something recording from the filter (it only runs then).")
+                            : QString());
+}
+
+void TunerWindow::onMetrics(const DfInstance &instance, const DfMetrics &m)
+{
+    const DfChain *c = current();
+    if (!c || c->pid == 0 || m_metrics->instanceFor(c->pid, c->channels) == nullptr
+        || m_metrics->instanceFor(c->pid, c->channels)->service != instance.service) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    m_lastMetricsMs = now;
+    m_last = m;
+    if (m.speech()) {
+        m_lastSpeechMs = now;
+        if (!m_speaking) {
+            m_speaking = true;
+            Q_EMIT speakingChanged(true);
+        }
+    }
+    if (!isVisible()) {
+        return;
+    }
+    m_inMeter->setLevels(m.inRms, m.inPeak);
+    m_outMeter->setLevels(m.outRms, m.outPeak);
+    m_inLabel->setText(QStringLiteral("%1 / %2 dBFS").arg(dbText(m.inRms), dbText(m.inPeak)));
+    m_outLabel->setText(QStringLiteral("%1 / %2 dBFS").arg(dbText(m.outRms), dbText(m.outPeak)));
+    m_stageBar->setCounts(m.stages);
+    const int stage = m.dominantStage();
+    m_stageLabel->setText(stageText(stage));
+    const QString deciding = decidingPort(stage);
+    for (const Row &r : std::as_const(m_rows)) {
+        if (r.marker) {
+            r.marker->setMarker(std::isnan(m.lsnr) ? qQNaN() : (m.lsnr - r.info->min) / r.info->step);
+        }
+        QFont f = r.label->font();
+        f.setBold(r.info->port == deciding);
+        r.label->setFont(f);
+    }
+    QString info = std::isnan(m.lsnr) ? QStringLiteral("SNR: -") : QStringLiteral("Estimated SNR: %1 dB").arg(m.lsnr, 0, 'f', 0);
+    if (m.inRms > -119. && m.outRms > -119.) {
+        info += QStringLiteral(" · reduction %1 dB").arg(m.inRms - m.outRms, 0, 'f', 0);
+    }
+    info += QStringLiteral(" · CPU %1 ms per 10 ms (max %2)").arg(m.procAvg, 0, 'f', 1).arg(m.procMax, 0, 'f', 1);
+    if (m.underruns || m.dropped) {
+        info += QStringLiteral(" · <b>underruns %1 samples, dropped %2 frames</b>").arg(m.underruns).arg(m.dropped);
+    }
+    m_liveInfo->setText(info);
+}
+
+QString TunerWindow::liveText() const
+{
+    if (m_last.frames == 0) {
+        return QString();
+    }
+    QString t = stageText(m_last.dominantStage());
+    if (!std::isnan(m_last.lsnr)) {
+        t += QStringLiteral(", SNR %1 dB").arg(m_last.lsnr, 0, 'f', 0);
+    }
+    return t;
 }
 
 QString TunerWindow::statusText() const

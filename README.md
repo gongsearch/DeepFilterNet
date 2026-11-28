@@ -21,6 +21,9 @@ and the training code are unchanged. Prebuilt plugins are on the
 plugin live while it runs in a PipeWire filter chain:
 
 - sliders for all plugin controls, applied immediately, and a bypass switch;
+- a live view of what the plugin does: levels in and out, estimated SNR next to the threshold
+  sliders, the processing stage of the last 100 ms and which threshold decided it, CPU time per
+  frame; a speech indicator on the tray icon;
 - named presets, chosen from a drop-down list or the tray menu, optionally applied whenever the
   filter chain starts;
 - *From config* goes back to the values in the filter-chain configuration, *Write to config...*
@@ -51,6 +54,9 @@ libpipewire) or install `deepfilter-tray-git` from `packaging/aur/`.
 - `Min Processing Buffer (frames)` sets the output reserve, which keeps latency predictable:
   (1 + frames) × 10 ms plus the model's lookahead. The reserve is kept when the queue is trimmed.
   The plugin logs output underruns and overloads, at most once per second.
+- Live metrics over D-Bus for monitoring tools (levels, SNR estimate, processing stage, CPU time,
+  underruns), collected only while a client holds a lease and never on the audio thread; see
+  [ladspa/README.md](ladspa/README.md#d-bus).
 - The unmaintained `ladspa` crate is replaced by a small built-in FFI layer (`ladspa/src/ffi.rs`).
 - The model is chosen at build time and only that one is embedded:
   - Cargo feature `default-model-ll` (default): the low latency model.
