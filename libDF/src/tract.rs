@@ -490,10 +490,6 @@ impl DfTract {
         );
         // Run encoder
         let mut enc_emb = self.enc.run(tvec!(self.erb_buf.clone(), self.cplx_buf_t.clone()))?;
-        /*            let mut enc_input = self.enc.input_buffer.take();
-        enc_input[0] = self.erb_buf.clone();
-        enc_input[1] = TValue::from(self.cplx_buf.clone().into_tensor().permute_axes(&[0, 3, 1, 2])?);
-        let mut enc_emb = self.enc.run(enc_input)?;*/
 
         let lsnr = *enc_emb.pop().unwrap().try_as_plain_ram()?.to_scalar::<f32>()?;
         let c0 = enc_emb.pop().unwrap();
@@ -540,9 +536,9 @@ impl DfTract {
 
     /// Process a noisy time domain sample and return the enhanced sample via mutable argument.
     pub fn process(&mut self, noisy: ArrayView2<f32>, mut enh: ArrayViewMut2<f32>) -> Result<f32> {
-        /*        debug_assert_eq!(noisy.len_of(Axis(0)), enh.len_of(Axis(0)));
+        debug_assert_eq!(noisy.len_of(Axis(0)), enh.len_of(Axis(0)));
         debug_assert_eq!(noisy.len_of(Axis(1)), enh.len_of(Axis(1)));
-        debug_assert_eq!(noisy.len_of(Axis(1)), self.hop_size);*/
+        debug_assert_eq!(noisy.len_of(Axis(1)), self.hop_size);
         let (max_a, e) = noisy.iter().fold((0f32, 0f32), |acc, x| {
             (acc.0.max(x.abs()), acc.1 + x.powi(2))
         });
@@ -591,8 +587,6 @@ impl DfTract {
         }
         self.rolling_spec_buf_y.push_back(buf_y);
         self.rolling_spec_buf_x.push_back(buf_x);
-        /*        self.rolling_spec_buf_x.push_back(self.temp_spec_buf.clone());
-        self.rolling_spec_buf_y.push_back(self.temp_spec_buf.clone()); */
         if self.atten_lim.unwrap_or_default() == 1. {
             enh.assign(&noisy);
             return Ok(35.);
@@ -700,10 +694,6 @@ impl DfTract {
             // synthesis() modifies its input: copy into a scratch buffer instead of to_owned()
             self.synth_buf.copy_from_slice(spec_ch.as_slice().unwrap());
             state.synthesis(&mut self.synth_buf, enh_out_ch.as_slice_mut().unwrap());
-            /*            state.synthesis(
-                spec_ch.as_slice().unwrap(), // zero-copy
-                enh_out_ch.as_slice_mut().unwrap(),
-            );*/
         }
         Ok(lsnr)
     }

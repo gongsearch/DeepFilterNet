@@ -3,7 +3,64 @@ A Low Complexity Speech Enhancement Framework for Full-Band Audio (48kHz) using 
 
 ![deepfilternet3](https://user-images.githubusercontent.com/16517898/225623209-a54fea75-ca00-404c-a394-c91d2d1146d2.svg)
 
-For PipeWire integration as a virtual noise suppression microphone look [here](https://github.com/Rikorose/DeepFilterNet/blob/main/ladspa/README.md).
+For PipeWire integration as a virtual noise suppression microphone look [here](ladspa/README.md).
+
+## About this fork
+
+This is [gongsearch/DeepFilterNet](https://github.com/gongsearch/DeepFilterNet), a fork of
+[Rikorose/DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) that focuses on the real-time
+LADSPA plugin for PipeWire. Upstream changes are merged regularly. The models, the Python framework
+and the training code are unchanged. Prebuilt plugins are on the
+[releases page](https://github.com/gongsearch/DeepFilterNet/releases) (tags `ladspa-v*`).
+
+### Differences from upstream
+
+**LADSPA plugin (`ladspa/`)**
+
+- Real-time safe audio thread: `run()` doesn't allocate, block, log or spin, not even when
+  controls change. Control changes go through a bounded channel with `try_send`, so a burst of
+  automation can't grow memory.
+- Processing runs on its own worker thread with real-time priority (`SCHED_FIFO`). If that isn't
+  allowed, it falls back to RTKit over D-Bus (Cargo feature `rtkit`, on by default).
+- Lifecycle fixes:
+  - The worker is joined when the host unloads the plugin, so no thread or memory leaks.
+  - The model is loaded once per instance.
+  - Suspend/resume (deactivate/activate) works.
+- More robust: if the sample rate isn't 48 kHz or the worker fails, the plugin passes the audio
+  through instead of crashing the host. The plugin is built with `panic = "unwind"` (Cargo profile
+  `release-ladspa`) so a panic can't abort PipeWire.
+- `Min Processing Buffer (frames)` sets the output reserve, which keeps latency predictable:
+  (1 + frames) × 10 ms plus the model's lookahead. The reserve is kept when the queue is trimmed.
+  The plugin logs output underruns and overloads, at most once per second.
+- The unmaintained `ladspa` crate is replaced by a small built-in FFI layer (`ladspa/src/ffi.rs`).
+- The model is chosen at build time and only that one is embedded:
+  - Cargo feature `default-model-ll` (default): the low latency model.
+  - `--no-default-features --features default-model,rtkit,dbus`: the normal DeepFilterNet3 model.
+    It has 20 ms more lookahead and needs about 40 % of the CPU time of the low latency model.
+- Fixed flaky thread-count tests, and added a test that control changes don't allocate.
+
+**libDF**
+
+- `DfTract::process` doesn't allocate per frame. Rolling spectrum buffers, encoder input and
+  synthesis buffers are reused instead of cloned. All-zero masks are applied without a new tensor.
+- `DFState` analysis/synthesis reuse their FFT buffers.
+- The post filter is simpler and now also processes the last frequency bin (changes the output by
+  at most 1 LSB). Everything else gives bit-identical output.
+- The clipping warning is logged at most once per second instead of every frame.
+
+**Dependencies and build**
+
+- Dependencies updated: tract 0.23, ndarray 0.17, pyo3/numpy 0.30, rubato 1.0, rand 0.9,
+  thiserror 2, itertools 0.15, rustfft 6.4 / realfft 3.5, zbus 6, and `hdf5-metno` instead of a
+  pinned git revision of hdf5-rust. The lockfile is updated for security advisories, and the MSRV
+  is now 1.85.
+- `compile.sh` builds the plugin for the local CPU (`target-cpu=native`) with the normal DFN3 model
+  (`MODEL=ll ./compile.sh` builds the low latency model). It installs the plugin to
+  `~/.local/lib/ladspa/`.
+- The GitHub workflow `.github/workflows/ladspa-release.yml` builds portable plugins for x86_64,
+  aarch64 and armv7 with both models. It publishes them as a release when a `ladspa-v*` tag is
+  pushed. The upstream workflows are disabled in this fork.
+- `CLAUDE.md` with build and test commands for working on the code.
 
 ### Demo
 
