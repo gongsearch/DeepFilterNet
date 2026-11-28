@@ -21,6 +21,8 @@ pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3>=0.3.40)
 add_executable(deepfilter-tray
     src/main.cpp
     src/configvalues.cpp
+    src/configwriter.cpp
+    src/presets.cpp
     src/controls.cpp
     src/pwcontrol.cpp
     src/tunerwindow.cpp
@@ -37,5 +39,12 @@ install(TARGETS deepfilter-tray ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
 install(FILES io.github.gongsearch.DeepFilterTray.desktop DESTINATION ${KDE_INSTALL_APPDIR})
 install(FILES icons/deepfilter-tray.svg icons/deepfilter-tray-bypass.svg
         DESTINATION ${KDE_INSTALL_ICONDIR}/hicolor/scalable/apps)
+
+if (BUILD_TESTING)
+    find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Test)
+    add_executable(configwriter_test tests/configwriter_test.cpp src/configwriter.cpp)
+    target_link_libraries(configwriter_test PRIVATE Qt6::Core Qt6::Test)
+    add_test(NAME configwriter_test COMMAND configwriter_test)
+endif()
 
 feature_summary(WHAT ALL FATAL_ON_MISSING_REQUIRED_PACKAGES)

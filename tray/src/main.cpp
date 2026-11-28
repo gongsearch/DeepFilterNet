@@ -1,5 +1,7 @@
 // DeepFilter Tray: live tuning of the DeepFilter LADSPA plugin in PipeWire filter chains.
 #include "configvalues.h"
+#include "configwriter.h"
+#include "presets.h"
 #include "pwcontrol.h"
 #include "tunerwindow.h"
 
@@ -71,16 +73,46 @@ int main(int argc, char **argv)
                               QStringLiteral("port=value"));
     QCommandLineOption configOpt(QStringLiteral("from-config"),
                                  QStringLiteral("Reset every running DeepFilter instance to the values in its filter-chain configuration, then exit."));
+    QCommandLineOption presetOpt(QStringLiteral("preset"), QStringLiteral("Apply a saved preset to every running DeepFilter instance, then exit."),
+                                 QStringLiteral("name"));
+    QCommandLineOption presetsOpt(QStringLiteral("presets"), QStringLiteral("List the saved presets, then exit."));
     parser.addOption(listOpt);
     parser.addOption(setOpt);
     parser.addOption(configOpt);
+    parser.addOption(presetOpt);
+    QCommandLineOption writeOpt(QStringLiteral("write-config"),
+                                QStringLiteral("Write the current values (after --set/--preset/--from-config) of every running instance into "
+                                               "its filter-chain configuration file (a backup is kept), then exit."));
+    QCommandLineOption dryOpt(QStringLiteral("dry-run"), QStringLiteral("With --write-config: only show the file and the changes."));
+    parser.addOption(presetsOpt);
+    parser.addOption(writeOpt);
+    parser.addOption(dryOpt);
     parser.process(app);
+
+    if (parser.isSet(presetsOpt)) {
+        for (const QString &name : Presets::names()) {
+            std::printf("%s\n", qPrintable(name));
+            const QMap<QString, double> v = Presets::values(name);
+            for (auto it = v.cbegin(); it != v.cend(); ++it) {
+                std::printf("  %s = %s\n", qPrintable(it.key()), qPrintable(QString::number(it.value())));
+            }
+        }
+        return 0;
+    }
 
     PwControl pw;
 
-    if (parser.isSet(listOpt) || parser.isSet(setOpt) || parser.isSet(configOpt)) {
+    if (parser.isSet(listOpt) || parser.isSet(setOpt) || parser.isSet(configOpt) || parser.isSet(presetOpt)
+        || parser.isSet(writeOpt)) {
         // Command line mode: collect the instances for a moment, act, exit.
         QMap<QString, double> set;
+        if (parser.isSet(presetOpt)) {
+            set = Presets::values(parser.value(presetOpt));
+            if (set.isEmpty()) {
+                std::fprintf(stderr, "no preset \"%s\" (see --presets)\n", qPrintable(parser.value(presetOpt)));
+                return 2;
+            }
+        }
         for (const QString &a : parser.values(setOpt)) {
             const int eq = a.lastIndexOf(QLatin1Char('='));
             bool ok = false;
@@ -134,6 +166,33 @@ int main(int argc, char **argv)
                     for (auto it = c.values.cbegin(); it != c.values.cend(); ++it) {
                         std::printf("  %s = %s\n", qPrintable(it.key()), qPrintable(QString::number(it.value())));
                     }
+                    if (parser.isSet(writeOpt)) {
+                        ConfigEdit edit;
+                        QString error;
+                        if (!prepareConfigEdit(c, c.values, &edit, &error)) {
+                            std::fprintf(stderr, "  cannot write the config: %s\n", qPrintable(error));
+                            rc = 1;
+                            continue;
+                        }
+                        std::printf("  config file %s:\n", qPrintable(edit.file));
+                        for (auto it = c.values.cbegin(); it != c.values.cend(); ++it) {
+                            const bool had = edit.before.contains(it.key());
+                            std::printf("    %s: %s -> %s\n", qPrintable(it.key()),
+                                        had ? qPrintable(QString::number(edit.before.value(it.key()))) : "(not set)",
+                                        qPrintable(QString::number(it.value())));
+                        }
+                        if (parser.isSet(dryOpt)) {
+                            std::printf("  (dry run, nothing written)\n");
+                            continue;
+                        }
+                        QString backup;
+                        if (!commitConfigEdit(edit, &backup, &error)) {
+                            std::fprintf(stderr, "  %s\n", qPrintable(error));
+                            rc = 1;
+                        } else {
+                            std::printf("  written, backup %s\n", qPrintable(backup));
+                        }
+                    }
                 }
                 app.exit(rc);
             });
@@ -166,6 +225,22 @@ int main(int argc, char **argv)
     auto *bypass = menu->addAction(QStringLiteral("Bypass noise reduction"));
     bypass->setCheckable(true);
     QObject::connect(bypass, &QAction::triggered, &window, [&window](bool on) { window.setBypassed(on); });
+    auto *presetMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("bookmarks")), QStringLiteral("Presets"));
+    QObject::connect(presetMenu, &QMenu::aboutToShow, presetMenu, [presetMenu, &window] {
+        presetMenu->clear();
+        const QString active = window.currentPreset();
+        const QStringList names = Presets::names();
+        if (names.isEmpty()) {
+            presetMenu->addAction(QStringLiteral("(no presets - save one in the window)"))->setEnabled(false);
+        }
+        for (const QString &name : names) {
+            QAction *a = presetMenu->addAction(name);
+            a->setCheckable(true);
+            a->setChecked(name == active);
+            a->setEnabled(window.hasChains());
+            QObject::connect(a, &QAction::triggered, &window, [&window, name] { window.applyPreset(name); });
+        }
+    });
     menu->addSeparator();
     auto *autostart = menu->addAction(QStringLiteral("Start at login"));
     autostart->setCheckable(true);

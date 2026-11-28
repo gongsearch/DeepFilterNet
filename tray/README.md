@@ -13,15 +13,25 @@ PipeWire filter chain (for example the virtual noise-free microphone from
   asks the filter-chain process for its config name (`config.name`, e.g. `filter-chain.conf`) and
   reads the merged configuration including drop-ins with `pw-config`. Controls the configuration
   doesn't set get the plugin default. **Plugin defaults** sets the plugin's built-in defaults.
-- **Save** remembers the values per filter; with *Apply saved values when the filter starts* they
-  are applied every time the filter chain (re)starts while the app runs. Without it, the values in
-  the filter-chain configuration stay in charge.
+- **Presets**: save the current values under a name (*Save as...*) and apply them later from the
+  drop-down list in the window or the *Presets* submenu of the tray icon. The list shows which
+  preset matches the current values. Presets are shared by all filters and stored readable in
+  `~/.config/deepfilter-tray/presets.json`.
+- *When the filter starts*: per filter, either keep the values of the configuration file or apply
+  a preset each time the filter chain (re)starts while the app runs.
+- **Write to config...** writes the current values into the filter-chain configuration file that
+  defines the filter (found with `pw-config paths`), so they are used at every start even without
+  the app. Only the numbers in the `control = { ... }` block of the DeepFilter node change
+  (missing controls are added); comments and formatting stay. It shows the changes first, keeps a
+  backup (`<file>.bak-<date>-<time>`) and reads the file back through `pw-config` to check it.
+  Files outside your home (e.g. `/usr/share/pipewire`) are not changed; copy the configuration to
+  `~/.config/pipewire/filter-chain.conf.d/` first.
 - *Start at login* in the tray menu.
 
 The values are set the same way as with
-`pw-cli set-param <node> Props '{ params = [ "DeepFilter_Mono:Attenuation Limit (dB)" 70 ] }'`.
-They are not written to the filter-chain configuration file; save them in the app or copy them
-into your configuration.
+`pw-cli set-param <node> Props '{ params = [ "DeepFilter_Mono:Attenuation Limit (dB)" 70 ] }'`;
+live changes last until the filter chain restarts, unless you write them to the configuration or
+let the app apply a preset at start.
 
 Command line (no tray, for scripts):
 
@@ -29,6 +39,10 @@ Command line (no tray, for scripts):
 deepfilter-tray --list                                   # running instances and their values
 deepfilter-tray --set "Attenuation Limit (dB)=60"        # set on every running instance
 deepfilter-tray --from-config                            # back to the configured values
+deepfilter-tray --presets                                # saved presets
+deepfilter-tray --preset "Calls"                         # apply a preset
+deepfilter-tray --preset "Calls" --write-config --dry-run  # show what would be written
+deepfilter-tray --write-config                           # write the live values to the config file
 ```
 
 EasyEffects hosts the plugin itself, not as a PipeWire filter chain; use its own controls there.
@@ -41,6 +55,7 @@ Needs Qt 6, KDE Frameworks 6 (KStatusNotifierItem, extra-cmake-modules) and libp
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=~/.local
 cmake --build build
 cmake --install build
+# tests of the config file editor: add -DBUILD_TESTING=ON, then ctest --test-dir build
 ```
 
 Arch Linux: `packaging/aur/deepfilter-tray-git` in the repository root.
