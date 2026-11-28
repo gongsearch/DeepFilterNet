@@ -2,7 +2,7 @@
 # Prebuilt plugin from the releases of the gongsearch/DeepFilterNet fork. Update with
 # packaging/aur/update-bin.sh <tag> in the repository.
 pkgname=deepfilternet-ladspa-bin
-_tag=ladspa-v0.5.7-2
+_tag=ladspa-v0.5.7-3
 _ver=${_tag#ladspa-v}
 pkgver=${_ver//-/.}
 pkgrel=1
@@ -28,9 +28,9 @@ sha256sums=('5b557204df0e48984acc45d2a2e939695beb1591cd0dc4db78b663d63293c2e7'
             '1b5c26e53580d48ff978be99f0acef8da411a8280f9472d9cab20bc1240a2ef0'
             '24e6bb09c928af8d8e56268082f87413247ce36b39dd5d33add2f9893968065e'
             '1eaee808c5fb6b4e895ba30425285a5cdc5dd25bba2cd230f264c2200c331aec')
-sha256sums_x86_64=('67ea429db3862fc935a176dea027ebd602914d909cc2b43772749264f02c0ae4')
-sha256sums_aarch64=('f955dd90c904b0f17256b27c40f36204b6bfe4de647b78c92a148fa6f60da7ba')
-sha256sums_armv7h=('e867b50e56ffbe578fd94cb57836ba550f89fbd1ffe6deba274cd69be9017dff')
+sha256sums_x86_64=('d93b41603a5bfc5fee4c18a27b64d951728816788483f031a2a787006a632c79')
+sha256sums_aarch64=('b01951da1d77e2facefe5828a84470b9a98176626af02b0bb5d9f19f0542fd96')
+sha256sums_armv7h=('43652b86501edf93ef8050f7a80140ad9846fd022764487880ee8aaf535e7ec2')
 options=('!strip' '!debug')
 
 package() {
