@@ -1,10 +1,15 @@
 # DeepFilterNet LADSPA Plugin
 
-The LADSPA plugin uses a new model without any lookahead. The minimum latency is 20 ms (STFT processing) and additional latency depending on your LADSPA host such as Pipewire.
+The LADSPA plugin embeds one model, chosen at build time: DeepFilterNet3 (default of `./compile.sh` and of this fork's releases, 2 frames = 20 ms lookahead, ~40 % of the CPU time of the low latency model) or the low latency model without lookahead (`MODEL=ll ./compile.sh`, Cargo feature `default-model-ll`). The minimum latency is 20 ms (STFT processing) plus the model's lookahead and additional latency depending on your LADSPA host such as Pipewire.
 
 ## Installation
 
-You can download a release build (look for `libdeep_filter_ladspa`) from [here](https://github.com/Rikorose/DeepFilterNet/releases).
+Prebuilt plugins of this fork (Linux x86_64 / aarch64 / armv7, normal and low latency model) are on the
+[releases page of gongsearch/DeepFilterNet](https://github.com/gongsearch/DeepFilterNet/releases)
+(look for `libdeep_filter_ladspa`, releases tagged `ladspa-v*`); the release notes explain which file to pick.
+Upstream builds: [Rikorose/DeepFilterNet releases](https://github.com/Rikorose/DeepFilterNet/releases).
+
+To build it yourself for your own CPU: `./compile.sh` in the repository root (installs to `~/.local/lib/ladspa/`).
 
 Or you can manually build the plugin via:
 
