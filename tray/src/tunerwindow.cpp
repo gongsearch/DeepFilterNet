@@ -23,6 +23,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
 
 namespace
@@ -133,6 +134,12 @@ TunerWindow::TunerWindow(PwControl *pw, MetricsClient *metrics, QWidget *parent)
     for (const ControlInfo &c : deepFilterControls()) {
         auto *label = new QLabel(c.label);
         label->setToolTip(c.help);
+        {
+            // The deciding threshold is shown in bold: reserve that width so the sliders stay put.
+            QFont bold = label->font();
+            bold.setBold(true);
+            label->setMinimumWidth(QFontMetrics(bold).horizontalAdvance(c.label) + 2);
+        }
         MarkerSlider *marker = isThreshold(c.port) ? new MarkerSlider(Qt::Horizontal) : nullptr;
         QSlider *slider = marker ? marker : new QSlider(Qt::Horizontal);
         slider->setRange(0, toSlider(c, c.max));
@@ -184,8 +191,26 @@ TunerWindow::TunerWindow(PwControl *pw, MetricsClient *metrics, QWidget *parent)
     m_stageLabel = new QLabel;
     m_liveInfo = new QLabel;
     m_liveInfo->setWordWrap(true);
-    for (QLabel *l : {m_inLabel, m_outLabel}) {
-        l->setMinimumWidth(l->fontMetrics().horizontalAdvance(QStringLiteral("-120 / -120 dBFS")));
+    // Nothing may change size while the values change: fixed meter widths, a fixed right-aligned
+    // value column wide enough for the longest text, tabular digits, a fixed info height.
+    QFont tabular = font();
+    tabular.setFeature(QFont::Tag("tnum"), 1);
+    int valueWidth = 0;
+    for (int st = 0; st < DfMetrics::StageCount; ++st) {
+        valueWidth = std::max(valueWidth, QFontMetrics(tabular).horizontalAdvance(stageText(st)));
+    }
+    valueWidth = std::max(valueWidth, QFontMetrics(tabular).horizontalAdvance(QStringLiteral("-inf / -inf dBFS")));
+    valueWidth = std::max(valueWidth, QFontMetrics(tabular).horizontalAdvance(QStringLiteral("-120 / -120 dBFS")));
+    for (QLabel *l : {m_inLabel, m_outLabel, m_stageLabel}) {
+        l->setFont(tabular);
+        l->setFixedWidth(valueWidth + 4);
+        l->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    }
+    m_liveInfo->setFont(tabular);
+    m_liveInfo->setFixedHeight(QFontMetrics(tabular).lineSpacing() * 2 + 4);
+    m_liveInfo->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    for (QWidget *w : std::initializer_list<QWidget *>{m_inMeter, m_outMeter, m_stageBar}) {
+        w->setFixedWidth(240);
     }
     auto *inName = new QLabel(QStringLiteral("DeepFilter input"));
     inName->setToolTip(QStringLiteral("Level going into the plugin: RMS bar, peak line (-60 ... 0 dBFS)."));
@@ -206,7 +231,7 @@ TunerWindow::TunerWindow(PwControl *pw, MetricsClient *metrics, QWidget *parent)
     live->addWidget(m_stageBar, 2, 1);
     live->addWidget(m_stageLabel, 2, 2);
     live->addWidget(m_liveInfo, 3, 0, 1, 3);
-    live->setColumnStretch(1, 1);
+    live->setColumnStretch(3, 1); // free space after the value column: meters and values stay together
     layout->addWidget(m_liveBox);
     connect(m_metrics, &MetricsClient::metrics, this, &TunerWindow::onMetrics);
     m_staleTimer->setInterval(500);

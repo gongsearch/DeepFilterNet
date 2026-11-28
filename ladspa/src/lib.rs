@@ -467,8 +467,10 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
             plugin.stop_worker();
             plugin.passthrough = true;
         }
+        // Unit tests read the metrics directly from metrics_rx instead (the D-Bus side was
+        // checked against a real filter chain).
         #[cfg(feature = "dbus")]
-        if !plugin.passthrough {
+        if !plugin.passthrough && !cfg!(test) {
             if let Some(rx) = plugin.metrics_rx.take() {
                 plugin.metrics_dbus = Some(spawn_instance_dbus(
                     rx,
