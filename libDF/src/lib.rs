@@ -260,7 +260,13 @@ pub fn band_unit_norm(xs: &mut [Complex32], state: &mut [f32], alpha: f32) {
     debug_assert_eq!(xs.len(), state.len());
     for (x, s) in xs.iter_mut().zip(state.iter_mut()) {
         *s = x.norm() * (1. - alpha) + *s * alpha;
-        *x /= s.sqrt();
+        // After long digital silence the running norm of a silent bin can reach 0 (hosts that
+        // flush subnormals to zero); 0 / 0 would be NaN. The bin is silent, so 0 is correct.
+        if *s == 0. {
+            *x = Complex32::new(0., 0.);
+        } else {
+            *x /= s.sqrt();
+        }
     }
 }
 
@@ -278,8 +284,14 @@ pub fn band_unit_norm_t(xs: &[Complex32], state: &mut [f32], alpha: f32, out: &m
         o_im.iter_mut(),
     ) {
         *s = x.norm() * (1. - alpha) + *s * alpha;
-        *o_re /= s.sqrt();
-        *o_im /= s.sqrt();
+        // See band_unit_norm: a silent bin whose norm flushed to 0 must not become NaN.
+        if *s == 0. {
+            *o_re = 0.;
+            *o_im = 0.;
+        } else {
+            *o_re /= s.sqrt();
+            *o_im /= s.sqrt();
+        }
     }
 }
 
@@ -619,6 +631,25 @@ mod tests {
     use rand::distr::{Distribution, Uniform};
 
     use super::*;
+
+    #[test]
+    fn test_band_unit_norm_zero_state() {
+        let mut bins = [Complex32::new(0., 0.), Complex32::new(3., 4.)];
+        let mut state = [0., 3.];
+        band_unit_norm(&mut bins, &mut state, 0.5);
+        assert_eq!(state, [0., 4.]);
+        assert_eq!(bins, [Complex32::new(0., 0.), Complex32::new(1.5, 2.)]);
+    }
+
+    #[test]
+    fn test_band_unit_norm_t_zero_state() {
+        let bins = [Complex32::new(0., 0.), Complex32::new(3., 4.)];
+        let mut state = [0., 3.];
+        let mut output = [0., 3., 0., 4.];
+        band_unit_norm_t(&bins, &mut state, 0.5, &mut output);
+        assert_eq!(state, [0., 4.]);
+        assert_eq!(output, [0., 1.5, 0., 2.]);
+    }
 
     #[test]
     fn test_erb_inout() {

@@ -231,7 +231,7 @@ pub struct DfTract {
     rolling_spec_buf_y: VecDeque<Tensor>, // Enhanced stage 1 spec buf
     rolling_spec_buf_x: VecDeque<Tensor>, // Noisy spec buf
     synth_buf: Vec<Complex32>, // Scratch spectrum for synthesis (which modifies its input)
-    skip_counter: usize,  // Increment when wanting to skip processing due to low RMS
+    skip_counter: usize,  // Consecutive frames with low RMS; > 5 skips the network
     clip_frames: usize,   // Frames with possible clipping since the last warning
     clip_log_holdoff: usize, // Frames until the next clipping warning may be logged
 }
@@ -608,7 +608,6 @@ impl DfTract {
                     &self.m_zeros,
                 );
             }
-            self.skip_counter = 0;
         } else if let Gains::Mask(gains) = gains {
             let mut gains = gains.into_plain_array()?;
             if gains.shape()[0] < noisy.shape()[0] {
@@ -632,11 +631,11 @@ impl DfTract {
                     );
                 }
             }
-            self.skip_counter = 0;
-        } else {
-            // gains are None => skipped due to LSNR
-            self.skip_counter += 1;
         }
+        // Gains::Skip (clean speech): the spectrum stays unprocessed. skip_counter is left to
+        // the RMS check above: resetting it here for the zero mask that the model picks on
+        // silence kept it from ever reaching the silence limit (upstream issue #713), so the
+        // network kept running on digital silence.
 
         // This spectrum will only be used for the upper frequecies
         let spec = self.rolling_spec_buf_y.get(self.df_order - 1).unwrap();
@@ -1128,4 +1127,44 @@ pub fn as_arrayview_mut_complex<'a>(
 }
 pub fn tvalue_to_array_view_mut(x: &mut TValue) -> ArrayViewMutD<'_, f32> {
     unsafe { ArrayViewMutD::from_shape_ptr(x.shape(), x.as_ptr_unchecked::<f32>() as *mut f32) }
+}
+
+#[cfg(all(test, any(feature = "default-model", feature = "default-model-ll")))]
+mod tests {
+    use super::*;
+
+    /// Digital silence (a muted mic) must skip the network after a few frames, keep the output
+    /// finite for minutes and recover as soon as a signal comes back (upstream issue #713).
+    #[test]
+    fn digital_silence_skips_network_and_recovers() {
+        let mut m = DfTract::new(DfParams::default(), &RuntimeParams::default_with_ch(1)).unwrap();
+        let hop = m.hop_size;
+        let zeros = Array2::<f32>::zeros((1, hop));
+        let mut out = Array2::<f32>::zeros((1, hop));
+        // 3 minutes of exact zeros
+        for i in 0..3 * 60 * m.sr / hop {
+            let lsnr = m.process(zeros.view(), out.view_mut()).unwrap();
+            assert!(
+                out.iter().all(|x| x.is_finite()),
+                "non-finite output in frame {i}"
+            );
+            if i > 5 {
+                assert_eq!(lsnr, -15., "network still running on silence in frame {i}");
+            }
+        }
+        // A tone with some noise: processing must resume with finite output
+        let mut t = 0usize;
+        let mut lsnr = -15.;
+        for _ in 0..100 {
+            let input = Array2::from_shape_fn((1, hop), |(_, j)| {
+                let n = (t + j) as f32;
+                0.1 * (n * 2. * std::f32::consts::PI * 440. / 48000.).sin()
+                    + 0.01 * ((n * 12.9898).sin() * 43758.547).fract()
+            });
+            t += hop;
+            lsnr = m.process(input.view(), out.view_mut()).unwrap();
+            assert!(out.iter().all(|x| x.is_finite()));
+        }
+        assert_ne!(lsnr, -15., "network did not resume after silence");
+    }
 }
