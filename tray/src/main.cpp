@@ -1,4 +1,5 @@
 // DeepFilter Tray: live tuning of the DeepFilter LADSPA plugin in PipeWire filter chains.
+#include "configvalues.h"
 #include "pwcontrol.h"
 #include "tunerwindow.h"
 
@@ -68,13 +69,16 @@ int main(int argc, char **argv)
     QCommandLineOption setOpt(QStringLiteral("set"),
                               QStringLiteral("Set a control of every running DeepFilter instance (repeatable), then exit."),
                               QStringLiteral("port=value"));
+    QCommandLineOption configOpt(QStringLiteral("from-config"),
+                                 QStringLiteral("Reset every running DeepFilter instance to the values in its filter-chain configuration, then exit."));
     parser.addOption(listOpt);
     parser.addOption(setOpt);
+    parser.addOption(configOpt);
     parser.process(app);
 
     PwControl pw;
 
-    if (parser.isSet(listOpt) || parser.isSet(setOpt)) {
+    if (parser.isSet(listOpt) || parser.isSet(setOpt) || parser.isSet(configOpt)) {
         // Command line mode: collect the instances for a moment, act, exit.
         QMap<QString, double> set;
         for (const QString &a : parser.values(setOpt)) {
@@ -104,15 +108,29 @@ int main(int argc, char **argv)
                 std::fprintf(stderr, "no DeepFilter filter chain found\n");
                 rc = 1;
             }
+            bool changed = false;
             for (const DfChain &c : std::as_const(chains)) {
-                if (!set.isEmpty()) {
-                    pw.setControls(c.nodeId, c.prefix, set);
+                QMap<QString, double> values;
+                if (parser.isSet(configOpt)) {
+                    QString error;
+                    values = configuredValues(c, &error);
+                    if (values.isEmpty()) {
+                        std::fprintf(stderr, "%s: %s\n", qPrintable(c.description), qPrintable(error));
+                        rc = 1;
+                    }
+                }
+                for (auto it = set.cbegin(); it != set.cend(); ++it) {
+                    values.insert(it.key(), it.value());
+                }
+                if (!values.isEmpty()) {
+                    pw.setControls(c.nodeId, c.prefix, values);
+                    changed = true;
                 }
             }
-            QTimer::singleShot(set.isEmpty() ? 0 : 500, &app, [&] {
+            QTimer::singleShot(changed ? 500 : 0, &app, [&] {
                 for (const DfChain &c : std::as_const(chains)) {
-                    std::printf("%s (node %u \"%s\", plugin \"%s\")\n", qPrintable(c.description), c.nodeId, qPrintable(c.nodeName),
-                                qPrintable(c.prefix));
+                    std::printf("%s (node %u \"%s\", plugin \"%s\", config %s)\n", qPrintable(c.description), c.nodeId, qPrintable(c.nodeName),
+                                qPrintable(c.prefix), qPrintable(c.configName));
                     for (auto it = c.values.cbegin(); it != c.values.cend(); ++it) {
                         std::printf("  %s = %s\n", qPrintable(it.key()), qPrintable(QString::number(it.value())));
                     }

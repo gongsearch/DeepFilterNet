@@ -23,8 +23,17 @@ struct PwControl::Node {
     spa_hook proxyListener{};
     QString name;
     QString description;
+    quint32 clientId = SPA_ID_INVALID;
     bool subscribed = false;
     QHash<QString, QMap<QString, double>> chains; // prefix -> values (last seen)
+};
+
+struct PwControl::Client {
+    quint32 id = 0;
+    pw_proxy *proxy = nullptr;
+    spa_hook clientListener{};
+    spa_hook proxyListener{};
+    QString configName;
 };
 
 namespace
@@ -114,6 +123,11 @@ struct PwCallbacks {
             if (n->description.isEmpty()) {
                 n->description = n->name;
             }
+            bool ok = false;
+            const quint32 cid = propString(info->props, PW_KEY_CLIENT_ID).toUInt(&ok);
+            if (ok) {
+                n->clientId = cid;
+            }
         }
         if (!n->subscribed && (info->change_mask & PW_NODE_CHANGE_MASK_PARAMS)) {
             for (uint32_t i = 0; i < info->n_params; ++i) {
@@ -153,9 +167,62 @@ struct PwCallbacks {
         n->proxy = nullptr;
     }
 
+    static void clientInfo(void *data, const pw_client_info *info)
+    {
+        auto *c = static_cast<PwControl::Client *>(data);
+        if (info->change_mask & PW_CLIENT_CHANGE_MASK_PROPS) {
+            c->configName = propString(info->props, "config.name");
+        }
+    }
+
+    static void clientProxyRemoved(void *data)
+    {
+        auto *c = static_cast<PwControl::Client *>(data);
+        pw_proxy_destroy(c->proxy);
+    }
+
+    static void clientProxyDestroy(void *data)
+    {
+        auto *c = static_cast<PwControl::Client *>(data);
+        spa_hook_remove(&c->clientListener);
+        spa_hook_remove(&c->proxyListener);
+        c->proxy = nullptr;
+    }
+
+    static void bindClient(PwControl *self, uint32_t id, const char *type)
+    {
+        auto *proxy = static_cast<pw_proxy *>(pw_registry_bind(self->m_registry, id, type, PW_VERSION_CLIENT, 0));
+        if (!proxy) {
+            return;
+        }
+        auto *c = new PwControl::Client;
+        c->id = id;
+        c->proxy = proxy;
+        static const pw_client_events clientEvents = [] {
+            pw_client_events e{};
+            e.version = PW_VERSION_CLIENT_EVENTS;
+            e.info = clientInfo;
+            return e;
+        }();
+        static const pw_proxy_events proxyEvents = [] {
+            pw_proxy_events e{};
+            e.version = PW_VERSION_PROXY_EVENTS;
+            e.destroy = clientProxyDestroy;
+            e.removed = clientProxyRemoved;
+            return e;
+        }();
+        pw_client_add_listener(reinterpret_cast<pw_client *>(proxy), &c->clientListener, &clientEvents, c);
+        pw_proxy_add_listener(proxy, &c->proxyListener, &proxyEvents, c);
+        self->m_clients.insert(id, c);
+    }
+
     static void registryGlobal(void *data, uint32_t id, uint32_t, const char *type, uint32_t, const spa_dict *)
     {
         auto *self = static_cast<PwControl *>(data);
+        if (std::strcmp(type, PW_TYPE_INTERFACE_Client) == 0) {
+            bindClient(self, id, type);
+            return;
+        }
         if (std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) {
             return;
         }
@@ -189,6 +256,13 @@ struct PwCallbacks {
     static void registryGlobalRemove(void *data, uint32_t id)
     {
         auto *self = static_cast<PwControl *>(data);
+        if (PwControl::Client *c = self->m_clients.take(id)) {
+            if (c->proxy) {
+                pw_proxy_destroy(c->proxy);
+            }
+            delete c;
+            return;
+        }
         PwControl::Node *n = self->m_nodes.take(id);
         if (!n) {
             return;
@@ -309,6 +383,13 @@ void PwControl::disconnectNow()
         delete n;
     }
     m_nodes.clear();
+    for (Client *c : std::as_const(m_clients)) {
+        if (c->proxy) {
+            pw_proxy_destroy(c->proxy);
+        }
+        delete c;
+    }
+    m_clients.clear();
     if (m_registryHook) {
         spa_hook_remove(static_cast<spa_hook *>(m_registryHook));
         delete static_cast<spa_hook *>(m_registryHook);
@@ -354,6 +435,9 @@ void PwControl::nodeParams(Node *node, const QHash<QString, QMap<QString, double
         c.prefix = it.key();
         c.nodeName = node->name;
         c.description = node->description;
+        if (const Client *cl = m_clients.value(node->clientId)) {
+            c.configName = cl->configName;
+        }
         c.values = it.value();
         chains.append(c);
     }

@@ -1,5 +1,6 @@
 #include "tunerwindow.h"
 
+#include "configvalues.h"
 #include "controls.h"
 
 #include <QCheckBox>
@@ -10,6 +11,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSettings>
 #include <QSlider>
@@ -129,6 +131,10 @@ TunerWindow::TunerWindow(PwControl *pw, QWidget *parent)
     layout->addWidget(m_applyOnStart);
 
     auto *buttons = new QHBoxLayout;
+    auto *configured = new QPushButton(QIcon::fromTheme(QStringLiteral("document-revert")), QStringLiteral("From config"));
+    configured->setToolTip(QStringLiteral(
+        "Set all controls to the values in the filter-chain configuration files (read now; controls "
+        "the configuration doesn't set get the plugin default)."));
     auto *defaults = new QPushButton(QStringLiteral("Plugin defaults"));
     defaults->setToolTip(QStringLiteral("Set all controls to the plugin's built-in defaults."));
     m_revertButton = new QPushButton(QStringLiteral("Revert"));
@@ -136,12 +142,14 @@ TunerWindow::TunerWindow(PwControl *pw, QWidget *parent)
     m_saveButton = new QPushButton(QIcon::fromTheme(QStringLiteral("document-save")), QStringLiteral("Save"));
     m_saveButton->setToolTip(QStringLiteral("Remember the current values for this filter."));
     auto *close = new QPushButton(QStringLiteral("Close"));
+    buttons->addWidget(configured);
     buttons->addWidget(defaults);
     buttons->addStretch(1);
     buttons->addWidget(m_revertButton);
     buttons->addWidget(m_saveButton);
     buttons->addWidget(close);
     layout->addLayout(buttons);
+    connect(configured, &QPushButton::clicked, this, &TunerWindow::applyConfigured);
     connect(defaults, &QPushButton::clicked, this, &TunerWindow::applyDefaults);
     connect(m_saveButton, &QPushButton::clicked, this, &TunerWindow::save);
     connect(m_revertButton, &QPushButton::clicked, this, &TunerWindow::revert);
@@ -357,6 +365,24 @@ void TunerWindow::applyDefaults()
 {
     for (const ControlInfo &ci : deepFilterControls()) {
         userChanged(ci.port, ci.defaultValue);
+    }
+    showValues();
+}
+
+void TunerWindow::applyConfigured()
+{
+    DfChain *c = current();
+    if (!c) {
+        return;
+    }
+    QString error;
+    const QMap<QString, double> values = configuredValues(*c, &error);
+    if (values.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("DeepFilter Tray"), QStringLiteral("Cannot read the configured values:\n") + error);
+        return;
+    }
+    for (auto it = values.cbegin(); it != values.cend(); ++it) {
+        userChanged(it.key(), it.value());
     }
     showValues();
 }

@@ -45,6 +45,7 @@ private:
     void userChanged(const QString &port, double value);
     void flush();
     void applyDefaults();
+    void applyConfigured();
     void save();
     void revert();
     QMap<QString, double> savedValues(const QString &key) const;

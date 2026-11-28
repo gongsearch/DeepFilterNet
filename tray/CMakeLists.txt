@@ -20,6 +20,7 @@ pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3>=0.3.40)
 
 add_executable(deepfilter-tray
     src/main.cpp
+    src/configvalues.cpp
     src/controls.cpp
     src/pwcontrol.cpp
     src/tunerwindow.cpp

@@ -18,6 +18,7 @@ struct DfChain {
     QString prefix;      // filter graph node name of the DeepFilter plugin, e.g. "DeepFilter_Mono"
     QString nodeName;    // node.name, stable across restarts (used for saved settings)
     QString description; // node.description or node.name
+    QString configName;  // config.name of the process that owns the node (e.g. filter-chain.conf)
     QMap<QString, double> values; // port name -> current value
 
     QString key() const { return nodeName + QLatin1Char('/') + prefix; }
@@ -62,5 +63,7 @@ private:
     void *m_coreHook = nullptr;     // spa_hook
     void *m_registryHook = nullptr; // spa_hook
     QHash<quint32, Node *> m_nodes; // only touched with the loop locked / on the PipeWire thread
+    struct Client;
+    QHash<quint32, Client *> m_clients; // client id -> config.name (PipeWire thread)
     bool m_reconnectPending = false;
 };
