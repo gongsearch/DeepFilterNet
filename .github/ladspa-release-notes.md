@@ -31,19 +31,22 @@ portable (no CPU-specific build flags); verify downloads with `sha256sum -c SHA2
 
 ## New in this release
 
-- Digital silence (e.g. a muted microphone) is handled as intended: after 5 silent frames the
-  network is skipped until a signal comes back (saves CPU), and a silent frequency bin can no longer
-  turn the output into NaN after long silence (upstream issue #713). Audio without digital silence
-  gives bit-identical output.
-- [DeepFilter Tray](https://github.com/gongsearch/DeepFilterNet/tree/main/tray): a KDE Plasma tray
-  app to tune the plugin live in a running filter chain, with named presets, "From config" and
-  "Write to config". It is built from source (Qt 6 / KDE Frameworks 6 / libpipewire, see its README)
-  and is not part of the release files.
-- Arch Linux PKGBUILDs in
-  [`packaging/aur/`](https://github.com/gongsearch/DeepFilterNet/tree/main/packaging/aur):
-  `deepfilternet-ladspa-bin` (these release files), `deepfilternet-ladspa-git`,
-  `deepfilter-tray-git`.
-- Release builds use `codegen-units = 1`.
+- Live metrics over D-Bus (builds with the `dbus` feature, like these release files): every plugin
+  instance reports input/output levels, the model's SNR estimate, what it did with the last frames
+  (silence, noise only, clean speech, ERB only, ERB + deep filter), CPU time per frame and output
+  underruns, 10 times per second while a client holds a lease (`Watch`). The audio thread is not
+  involved; while watched the worker spends about 2 µs per 10 ms frame on it, otherwise nothing.
+  Interface: see the D-Bus section of
+  [ladspa/README.md](https://github.com/gongsearch/DeepFilterNet/blob/main/ladspa/README.md#d-bus).
+- [DeepFilter Tray](https://github.com/gongsearch/DeepFilterNet/tree/main/tray) uses them for a
+  live view (levels, SNR marker under the threshold sliders, the processing stage and which
+  threshold decided it) and a speech indicator on its tray icon. The tray app is built from source
+  (Qt 6 / KDE Frameworks 6 / libpipewire) or with the `deepfilter-tray-git` PKGBUILD; it is not
+  part of the release files.
+
+Earlier in 0.5.7-2: digital silence skips the network and can't produce NaN (upstream issue
+#713), Arch Linux PKGBUILDs in
+[`packaging/aur/`](https://github.com/gongsearch/DeepFilterNet/tree/main/packaging/aur).
 
 ## Changes compared to upstream 0.5.6
 
@@ -58,6 +61,7 @@ portable (no CPU-specific build flags); verify downloads with `sha256sum -c SHA2
 - libDF: no per-frame allocations in the inference path, FFT buffers are reused, the post filter
   also processes the last frequency bin, clipping warnings are rate-limited, digital silence skips
   the network and can't produce NaN.
+- Live metrics over D-Bus for monitoring tools.
 - Dependencies updated (tract 0.23, ndarray 0.17, zbus 6, …).
 
 Code and model weights are dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`,
