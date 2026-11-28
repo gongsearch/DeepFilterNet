@@ -12,14 +12,16 @@ crate-type = ["cdylib"]
 dbus = ["dep:zbus", "dep:event-listener"]
 rtkit = ["dep:zbus"] # Fall back to RTKit if the worker thread can't get SCHED_FIFO directly
 default-model-ll = ["deep_filter/default-model-ll"]
+# Normal DFN3 model (2 frames lookahead): build with --no-default-features --features default-model,...
+# If both are enabled, the low latency model is used.
+default-model = ["deep_filter/default-model"]
 default = ["default-model-ll", "rtkit"]
 
 [dependencies]
 deep_filter = { path = "../libDF", default-features = false, features = [
     "tract",
     "use-jemalloc",
-    "default-model",
-] }
+] } # The model is chosen by the default-model-ll / default-model features above (only one embedded)
 ndarray = "0.17"
 env_logger = "0.11"
 uuid = { version = "1.18", features = ["v4", "fast-rng"] }
