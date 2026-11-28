@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::mpsc::{channel, Sender};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
@@ -23,7 +22,9 @@ use uuid::Uuid;
 static INIT_LOGGER: Once = Once::new();
 
 type AudioFrame = ArrayBase<OwnedRepr<f32>, Dim<[usize; 2]>>;
-type ControlProd = Sender<(DfControl, f32)>;
+// Bounded, so sending from run() never allocates (an unbounded channel allocates a new block
+// every few messages).
+type ControlProd = SyncSender<(DfControl, f32)>;
 type ControlRecv = Receiver<(DfControl, f32)>;
 #[cfg(feature = "dbus")]
 use ::{
@@ -89,6 +90,8 @@ struct Counters {
 const BUFFER_FRAMES_DEF: usize = 1;
 // Capacity of the channels between run() and the worker, in frames.
 const CHANNEL_FRAMES: usize = 128;
+// Capacity of the control channel; run() sends at most one message per control and block.
+const CONTROL_CHANNEL: usize = 32;
 // Frames allocated up front; enough for host blocks of up to 8192 samples.
 const POOL_INIT_FRAMES: usize = 32;
 // Samples per channel reserved for the audio queues (PipeWire's max. quantum is 8192).
@@ -165,7 +168,7 @@ fn get_worker_fn(
                     DfControl::MinThreshDb => df.min_db_thresh = v,
                     DfControl::MaxErbThreshDb => df.max_db_erb_thresh = v,
                     DfControl::MaxDfThreshDb => df.max_db_df_thresh = v,
-                    _ => (),
+                    DfControl::MinBufferFrames => (), // Handled in run(), never sent here
                 }
             }
 
@@ -364,7 +367,7 @@ fn new_df_plugin(channels: usize, sample_rate: u64) -> DfPlugin {
 
         let id = Uuid::new_v4().as_urn().to_string().split_at(33).1.to_string();
 
-        let (control_tx, control_rx) = channel();
+        let (control_tx, control_rx) = sync_channel(CONTROL_CHANNEL);
 
         let (raw_tx, raw_rx) = sync_channel(CHANNEL_FRAMES);
         let (clean_tx, clean_rx) = sync_channel(CHANNEL_FRAMES);
@@ -574,13 +577,20 @@ impl DfPlugin {
         let ch = self.channel_count;
         for (&p, c) in ports[2 * ch..].iter().zip(CONTROLS) {
             let v = *p;
-            if v != self.control_hist.get(&c) {
+            if v == self.control_hist.get(&c) {
+                continue;
+            }
+            if c == DfControl::MinBufferFrames {
+                // Only affects the output queue here; the worker does not need it.
                 self.control_hist.set(&c, v);
-                if c == DfControl::MinBufferFrames {
-                    self.set_buffer_frames(v);
-                }
-                // Only fails if the worker is gone, which is handled below.
-                let _ = self.control_tx.send((c, v));
+                self.set_buffer_frames(v);
+                continue;
+            }
+            match self.control_tx.try_send((c, v)) {
+                // Keep the old value in the history, so the change is sent again next block.
+                Err(TrySendError::Full(_)) => (),
+                // Sent, or the worker is gone (handled below).
+                _ => self.control_hist.set(&c, v),
             }
         }
 
@@ -1017,6 +1027,41 @@ mod tests {
         assert_eq!(allocs, 0, "run() allocated memory");
         assert!(out.iter().any(|&x| x != 0.), "no processed audio came back");
         assert!(!plugin.passthrough);
+    }
+
+    /// Control changes are forwarded to the worker from run(): that must not allocate either
+    /// (an unbounded channel allocates a new block every few messages).
+    #[test]
+    fn control_changes_do_not_allocate() {
+        let _serial = serial();
+        let mut plugin = new_df_plugin(1, 48000);
+        plugin.activate();
+        let block = 480;
+        let mut input = test_signal(block);
+        let mut output = vec![0f32; block];
+        let mut controls = [0f32, -15., 35., 35., 0., 0.];
+        let mut ports = vec![input.as_mut_ptr(), output.as_mut_ptr()];
+        ports.extend(controls.iter_mut().map(|c| c as *mut f32));
+        let t_block = Duration::from_secs_f64(block as f64 / 48000.);
+        let (cycles, measure) = (150, 100);
+        let mut allocs = 0;
+        for i in 0..cycles {
+            // Change three controls on every block, incl. the buffer frames handled in run().
+            unsafe {
+                *ports[2 + 1] = -15. + (i % 10) as f32; // Min processing threshold
+                *ports[2 + 4] = (i % 3) as f32; // Min Processing Buffer (frames)
+                *ports[2 + 5] = if i % 2 == 0 { 0. } else { 0.01 }; // Post Filter Beta
+            }
+            let before = ALLOCS.with(|c| c.get());
+            unsafe { plugin.run(block, &ports) };
+            if i >= cycles - measure {
+                allocs += ALLOCS.with(|c| c.get()) - before;
+            }
+            thread::sleep(t_block);
+        }
+        assert_eq!(allocs, 0, "run() allocated memory while controls changed");
+        assert!(!plugin.passthrough);
+        assert_eq!(plugin.control_hist.get(&DfControl::MinThreshDb), -15. + 9.);
     }
 
     /// Sends an impulse through the plugin in host blocks of one hop and returns after how many
