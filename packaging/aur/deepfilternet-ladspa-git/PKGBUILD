@@ -1,0 +1,62 @@
+# Maintainer: gongsearch <66825717+gongsearch@users.noreply.github.com>
+# Builds the plugin from the main branch of the gongsearch/DeepFilterNet fork.
+# Model: normal DeepFilterNet3 (20 ms lookahead, ~40 % of the CPU time of the low latency model).
+# For the low latency model build with: _model=ll makepkg
+pkgname=deepfilternet-ladspa-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc="DeepFilterNet3 noise suppression LADSPA plugin for PipeWire filter-chain / EasyEffects (real-time safe fork, git)"
+arch=('x86_64' 'aarch64' 'armv7h')
+url="https://github.com/gongsearch/DeepFilterNet"
+license=('MIT OR Apache-2.0')
+depends=('glibc' 'gcc-libs' 'dbus')
+makedepends=('git' 'cargo')
+optdepends=('pipewire: run the plugin in a filter-chain (virtual noise-free microphone)'
+            'easyeffects: use the plugin as microphone noise suppression')
+provides=('libdeep_filter_ladspa')
+conflicts=('libdeep_filter_ladspa')
+install=deepfilternet-ladspa.install
+source=("deepfilternet::git+${url}.git")
+sha256sums=('SKIP')
+options=('!lto')
+: "${_model:=normal}"
+
+pkgver() {
+  cd deepfilternet
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+_features() {
+  case "$_model" in
+    normal) echo "--no-default-features --features default-model,rtkit,dbus" ;;
+    ll)     echo "--features dbus" ;;
+    *) echo "_model must be normal or ll" >&2; return 1 ;;
+  esac
+}
+
+prepare() {
+  cd deepfilternet
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd deepfilternet
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  # shellcheck disable=SC2046
+  cargo build --frozen --profile release-ladspa -p deep-filter-ladspa $(_features)
+}
+
+check() {
+  cd deepfilternet
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  # shellcheck disable=SC2046
+  cargo test --frozen -p deep-filter-ladspa $(_features)
+}
+
+package() {
+  cd deepfilternet
+  install -Dm755 target/release-ladspa/libdeep_filter_ladspa.so "${pkgdir}/usr/lib/ladspa/libdeep_filter_ladspa.so"
+  install -Dm644 -t "${pkgdir}/usr/share/doc/${pkgname}" ladspa/filter-chain-configs/*.conf ladspa/README.md
+  install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}" LICENSE-MIT LICENSE-APACHE
+}

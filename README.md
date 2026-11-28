@@ -57,6 +57,12 @@ and the training code are unchanged. Prebuilt plugins are on the
 - `compile.sh` builds the plugin for the local CPU (`target-cpu=native`) with the normal DFN3 model
   (`MODEL=ll ./compile.sh` builds the low latency model). It installs the plugin to
   `~/.local/lib/ladspa/`.
+- Arch Linux packages in `packaging/aur/`: `deepfilternet-ladspa-bin` (the prebuilt release
+  plugin) and `deepfilternet-ladspa-git` (built from `main`, `_model=ll makepkg` for the low
+  latency model). Both install `/usr/lib/ladspa/libdeep_filter_ladspa.so` and conflict with other
+  packages providing `libdeep_filter_ladspa`. `packaging/aur/update-bin.sh <tag>` updates the -bin
+  package to a new release.
+- Release builds use `codegen-units = 1`.
 - The GitHub workflow `.github/workflows/ladspa-release.yml` builds portable plugins for x86_64,
   aarch64 and armv7 with both models. It publishes them as a release when a `ladspa-v*` tag is
   pushed. The upstream workflows are disabled in this fork.

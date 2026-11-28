@@ -1,0 +1,42 @@
+# Maintainer: gongsearch <66825717+gongsearch@users.noreply.github.com>
+# Prebuilt plugin from the releases of the gongsearch/DeepFilterNet fork. Update with
+# packaging/aur/update-bin.sh <tag> in the repository.
+pkgname=deepfilternet-ladspa-bin
+_tag=ladspa-v0.5.7-1
+_ver=${_tag#ladspa-v}
+pkgver=${_ver//-/.}
+pkgrel=1
+pkgdesc="DeepFilterNet3 noise suppression LADSPA plugin for PipeWire filter-chain / EasyEffects (real-time safe fork, prebuilt)"
+arch=('x86_64' 'aarch64' 'armv7h')
+url="https://github.com/gongsearch/DeepFilterNet"
+license=('MIT OR Apache-2.0')
+depends=('glibc' 'gcc-libs')
+optdepends=('pipewire: run the plugin in a filter-chain (virtual noise-free microphone)'
+            'easyeffects: use the plugin as microphone noise suppression')
+provides=('libdeep_filter_ladspa')
+conflicts=('libdeep_filter_ladspa')
+install=deepfilternet-ladspa.install
+_dl="${url}/releases/download/${_tag}"
+source=("deepfilter-mono-source-${_ver}.conf::${_dl}/deepfilter-mono-source.conf"
+        "deepfilter-stereo-sink-${_ver}.conf::${_dl}/deepfilter-stereo-sink.conf"
+        "LICENSE-MIT-${_ver}::${_dl}/LICENSE-MIT"
+        "LICENSE-APACHE-${_ver}::${_dl}/LICENSE-APACHE")
+source_x86_64=("libdeep_filter_ladspa-${_ver}-x86_64.so::${_dl}/libdeep_filter_ladspa-${_ver}-dfn3-x86_64-unknown-linux-gnu.so")
+source_aarch64=("libdeep_filter_ladspa-${_ver}-aarch64.so::${_dl}/libdeep_filter_ladspa-${_ver}-dfn3-aarch64-unknown-linux-gnu.so")
+source_armv7h=("libdeep_filter_ladspa-${_ver}-armv7h.so::${_dl}/libdeep_filter_ladspa-${_ver}-dfn3-armv7-unknown-linux-gnueabihf.so")
+sha256sums=('5b557204df0e48984acc45d2a2e939695beb1591cd0dc4db78b663d63293c2e7'
+            '1b5c26e53580d48ff978be99f0acef8da411a8280f9472d9cab20bc1240a2ef0'
+            '24e6bb09c928af8d8e56268082f87413247ce36b39dd5d33add2f9893968065e'
+            '1eaee808c5fb6b4e895ba30425285a5cdc5dd25bba2cd230f264c2200c331aec')
+sha256sums_x86_64=('e47d856ec3f4bf84f33768486c03aa6b194da08c8f01c659f3d58fc2b87220b0')
+sha256sums_aarch64=('df03f3f4cebf089d29c92283b707f81e38b34100ee3ba77dcee1e9c5ef4cf420')
+sha256sums_armv7h=('f4626d91fa35e44ec76962c8b23e58b4763a838c7c861fb2f8df5b5095403a5f')
+options=('!strip' '!debug')
+
+package() {
+  install -Dm755 "libdeep_filter_ladspa-${_ver}-${CARCH}.so" "${pkgdir}/usr/lib/ladspa/libdeep_filter_ladspa.so"
+  install -Dm644 "deepfilter-mono-source-${_ver}.conf" "${pkgdir}/usr/share/doc/${pkgname}/deepfilter-mono-source.conf"
+  install -Dm644 "deepfilter-stereo-sink-${_ver}.conf" "${pkgdir}/usr/share/doc/${pkgname}/deepfilter-stereo-sink.conf"
+  install -Dm644 "LICENSE-MIT-${_ver}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 "LICENSE-APACHE-${_ver}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+}

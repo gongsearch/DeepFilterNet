@@ -1,0 +1,24 @@
+pkgbase = deepfilternet-ladspa-git
+	pkgdesc = DeepFilterNet3 noise suppression LADSPA plugin for PipeWire filter-chain / EasyEffects (real-time safe fork, git)
+	pkgver = r0.0000000
+	pkgrel = 1
+	url = https://github.com/gongsearch/DeepFilterNet
+	install = deepfilternet-ladspa.install
+	arch = x86_64
+	arch = aarch64
+	arch = armv7h
+	license = MIT OR Apache-2.0
+	makedepends = git
+	makedepends = cargo
+	depends = glibc
+	depends = gcc-libs
+	depends = dbus
+	optdepends = pipewire: run the plugin in a filter-chain (virtual noise-free microphone)
+	optdepends = easyeffects: use the plugin as microphone noise suppression
+	provides = libdeep_filter_ladspa
+	conflicts = libdeep_filter_ladspa
+	options = !lto
+	source = deepfilternet::git+https://github.com/gongsearch/DeepFilterNet.git
+	sha256sums = SKIP
+
+pkgname = deepfilternet-ladspa-git

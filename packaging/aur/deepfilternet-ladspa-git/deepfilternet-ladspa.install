@@ -1,0 +1,13 @@
+post_install() {
+  cat <<'MSG'
+==> The plugin is installed as /usr/lib/ladspa/libdeep_filter_ladspa.so.
+==> Virtual noise-free microphone with PipeWire:
+==>   mkdir -p ~/.config/pipewire/filter-chain.conf.d
+==>   cp /usr/share/doc/deepfilternet-ladspa*/deepfilter-mono-source.conf ~/.config/pipewire/filter-chain.conf.d/
+==>   pipewire -c filter-chain.conf   (or as a systemd user service)
+==> Then pick "DeepFilter Noise Canceling Source" as microphone. EasyEffects finds the plugin itself.
+MSG
+}
+post_upgrade() {
+  echo "==> Restart the filter chain (or EasyEffects) to load the new plugin."
+}
