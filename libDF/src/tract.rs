@@ -219,10 +219,14 @@ pub struct DfTract {
     pub spec_buf: Tensor, // Real-valued spectrogram buffer of shape [n_ch, 1, 1, n_freqs, 2]
     erb_buf: TValue,      // Real-valued ERB feature buffer of shape [n_ch, 1, 1, n_erb]
     cplx_buf: TValue,     // Real-valued complex epectrum shape for DF of shape [n_ch, 1, nb_df, 2]
+    cplx_buf_t: TValue,   // cplx_buf permuted for the encoder, shape [n_ch, 2, 1, nb_df]
     m_zeros: Vec<f32>,    // Preallocated buffer for applying a zero mask
     rolling_spec_buf_y: VecDeque<Tensor>, // Enhanced stage 1 spec buf
     rolling_spec_buf_x: VecDeque<Tensor>, // Noisy spec buf
+    synth_buf: Vec<Complex32>, // Scratch spectrum for synthesis (which modifies its input)
     skip_counter: usize,  // Increment when wanting to skip processing due to low RMS
+    clip_frames: usize,   // Frames with possible clipping since the last warning
+    clip_log_holdoff: usize, // Frames until the next clipping warning may be logged
 }
 
 #[cfg(all(not(feature = "capi"), feature = "default-model"))]
@@ -299,6 +303,7 @@ impl DfTract {
         let cplx_buf = TValue::from(unsafe {
             Tensor::uninitialized_dt(f32::datum_type(), &[1, 1, nb_df, 2])?
         });
+        let cplx_buf_t = TValue::from(Tensor::zero::<f32>(&[1, 2, 1, nb_df])?);
         let m_zeros = vec![0.; nb_erb];
 
         let model_type = config.section(Some("train")).unwrap().get("model").unwrap();
@@ -347,13 +352,17 @@ impl DfTract {
             spec_buf,
             erb_buf,
             cplx_buf,
+            cplx_buf_t,
             m_zeros,
             rolling_spec_buf_y,
             rolling_spec_buf_x,
+            synth_buf: vec![Complex32::default(); n_freqs],
             df_states,
             post_filter: rp.post_filter,
             post_filter_beta: rp.post_filter_beta,
             skip_counter: 0,
+            clip_frames: 0,
+            clip_log_holdoff: 0,
         };
         m.init()?;
         #[cfg(feature = "timings")]
@@ -421,6 +430,7 @@ impl DfTract {
         self.spec_buf = Tensor::zero::<f32>(&spec_shape)?;
         self.erb_buf = TValue::from(Tensor::zero::<f32>(&[ch, 1, 1, self.nb_erb])?);
         self.cplx_buf = TValue::from(Tensor::zero::<f32>(&[ch, 1, self.nb_df, 2])?);
+        self.cplx_buf_t = TValue::from(Tensor::zero::<f32>(&[ch, 2, 1, self.nb_df])?);
 
         Ok(())
     }
@@ -452,11 +462,15 @@ impl DfTract {
                 as_slice_mut_complex(cplx_ch.as_slice_mut().unwrap()),
             );
         }
+        // The encoder takes the complex features as [n_ch, 2, 1, nb_df]: write them permuted into
+        // a preallocated buffer instead of copying and permuting a new tensor every frame.
+        tvalue_to_array_view_mut(&mut self.cplx_buf_t).assign(
+            &tvalue_to_array_view_mut(&mut self.cplx_buf)
+                .view()
+                .permuted_axes(IxDyn(&[0, 3, 1, 2])),
+        );
         // Run encoder
-        let mut enc_emb = self.enc.run(tvec!(
-            self.erb_buf.clone(),
-            TValue::from(self.cplx_buf.clone().into_tensor().permute_axes(&[0, 3, 1, 2])?)
-        ))?;
+        let mut enc_emb = self.enc.run(tvec!(self.erb_buf.clone(), self.cplx_buf_t.clone()))?;
         /*            let mut enc_input = self.enc.input_buffer.take();
         enc_input[0] = self.erb_buf.clone();
         enc_input[1] = TValue::from(self.cplx_buf.clone().into_tensor().permute_axes(&[0, 3, 1, 2])?);
@@ -519,17 +533,30 @@ impl DfTract {
         } else {
             self.skip_counter = 0;
         }
+        self.clip_log_holdoff = self.clip_log_holdoff.saturating_sub(1);
         if self.skip_counter > 5 {
             enh.fill(0.);
             return Ok(-15.);
         }
         if max_a > 0.9999 {
-            log::warn!("Possible clipping detected ({:.3}).", max_a)
+            // At most one warning per second of audio: a clipping input would otherwise log
+            // on every frame (100 times per second).
+            self.clip_frames += 1;
+            if self.clip_log_holdoff == 0 {
+                log::warn!(
+                    "Possible clipping detected ({:.3}, {} frame(s) since the last warning).",
+                    max_a,
+                    self.clip_frames
+                );
+                self.clip_frames = 0;
+                self.clip_log_holdoff = self.sr / self.hop_size;
+            }
         }
 
         // Signal model: y = f(s + n) = f(x)
-        self.rolling_spec_buf_y.pop_front();
-        self.rolling_spec_buf_x.pop_front();
+        // The oldest buffers are reused for the newest frame instead of cloning spec_buf.
+        let mut buf_y = self.rolling_spec_buf_y.pop_front().unwrap();
+        let mut buf_x = self.rolling_spec_buf_x.pop_front().unwrap();
         for (ns_ch, mut rbuf, state) in izip!(
             noisy.axis_iter(Axis(0)),
             self.spec_buf.to_plain_array_view_mut()?.axis_iter_mut(Axis(0)),
@@ -538,8 +565,13 @@ impl DfTract {
             let spec = as_slice_mut_complex(rbuf.as_slice_mut().unwrap());
             state.analysis(ns_ch.as_slice().unwrap(), spec);
         }
-        self.rolling_spec_buf_y.push_back(self.spec_buf.clone());
-        self.rolling_spec_buf_x.push_back(self.spec_buf.clone());
+        {
+            let spec = self.spec_buf.to_plain_array_view::<f32>()?;
+            buf_y.to_plain_array_view_mut::<f32>()?.assign(&spec);
+            buf_x.to_plain_array_view_mut::<f32>()?.assign(&spec);
+        }
+        self.rolling_spec_buf_y.push_back(buf_y);
+        self.rolling_spec_buf_x.push_back(buf_x);
         /*        self.rolling_spec_buf_x.push_back(self.temp_spec_buf.clone());
         self.rolling_spec_buf_y.push_back(self.temp_spec_buf.clone()); */
         if self.atten_lim.unwrap_or_default() == 1. {
@@ -585,8 +617,10 @@ impl DfTract {
         }
 
         // This spectrum will only be used for the upper frequecies
-        let spec = self.rolling_spec_buf_y.get_mut(self.df_order - 1).unwrap();
-        self.spec_buf.clone_from(spec);
+        let spec = self.rolling_spec_buf_y.get(self.df_order - 1).unwrap();
+        self.spec_buf
+            .to_plain_array_view_mut::<f32>()?
+            .assign(&spec.to_plain_array_view::<f32>()?);
         if let Some(coefs) = coefs {
             df(
                 &self.rolling_spec_buf_x,
@@ -635,10 +669,9 @@ impl DfTract {
             spec_enh.axis_iter(Axis(0)),
             enh.axis_iter_mut(Axis(0)),
         ) {
-            state.synthesis(
-                spec_ch.to_owned().as_slice_mut().unwrap(),
-                enh_out_ch.as_slice_mut().unwrap(),
-            );
+            // synthesis() modifies its input: copy into a scratch buffer instead of to_owned()
+            self.synth_buf.copy_from_slice(spec_ch.as_slice().unwrap());
+            state.synthesis(&mut self.synth_buf, enh_out_ch.as_slice_mut().unwrap());
             /*            state.synthesis(
                 spec_ch.as_slice().unwrap(), // zero-copy
                 enh_out_ch.as_slice_mut().unwrap(),
