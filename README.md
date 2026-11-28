@@ -13,6 +13,25 @@ LADSPA plugin for PipeWire. Upstream changes are merged regularly. The models, t
 and the training code are unchanged. Prebuilt plugins are on the
 [releases page](https://github.com/gongsearch/DeepFilterNet/releases) (tags `ladspa-v*`).
 
+### DeepFilter Tray
+
+![DeepFilter Tray](tray/screenshots/deepfilter-tray.png)
+
+[DeepFilter Tray](tray/README.md) is a small KDE Plasma system tray app for this fork. It tunes the
+plugin live while it runs in a PipeWire filter chain:
+
+- sliders for all plugin controls, applied immediately, and a bypass switch;
+- named presets, chosen from a drop-down list or the tray menu, optionally applied whenever the
+  filter chain starts;
+- *From config* goes back to the values in the filter-chain configuration, *Write to config...*
+  saves the current values into it (only the numbers change, comments stay, a backup is kept);
+- a command line for scripts: `deepfilter-tray --list`, `--set`, `--preset`, `--from-config`,
+  `--write-config`.
+
+It talks to PipeWire directly (no D-Bus build of the plugin needed) and finds every running filter
+chain with the plugin. Build it from [`tray/`](tray/README.md) (Qt 6, KDE Frameworks 6,
+libpipewire) or install `deepfilter-tray-git` from `packaging/aur/`.
+
 ### Differences from upstream
 
 **LADSPA plugin (`ladspa/`)**
@@ -47,6 +66,10 @@ and the training code are unchanged. Prebuilt plugins are on the
 - The post filter is simpler and now also processes the last frequency bin (changes the output by
   at most 1 LSB). Everything else gives bit-identical output.
 - The clipping warning is logged at most once per second instead of every frame.
+- Digital silence (e.g. a muted microphone) works as intended: after 5 silent frames the network
+  is skipped until a signal comes back, which saves CPU, and a silent frequency bin can no longer
+  turn the output into NaN after long silence (upstream issue #713). Audio without digital silence
+  gives bit-identical output.
 
 **Dependencies and build**
 
@@ -57,12 +80,12 @@ and the training code are unchanged. Prebuilt plugins are on the
 - `compile.sh` builds the plugin for the local CPU (`target-cpu=native`) with the normal DFN3 model
   (`MODEL=ll ./compile.sh` builds the low latency model). It installs the plugin to
   `~/.local/lib/ladspa/`.
-- [`tray/`](tray/README.md): DeepFilter Tray, a KDE system tray app to live-tune the plugin's
-  controls in running PipeWire filter chains (also `deepfilter-tray --list` / `--set`).
+- [`tray/`](tray/README.md): DeepFilter Tray, see above.
 - Arch Linux packages in `packaging/aur/`: `deepfilternet-ladspa-bin` (the prebuilt release
   plugin) and `deepfilternet-ladspa-git` (built from `main`, `_model=ll makepkg` for the low
-  latency model), plus `deepfilter-tray-git` for the tray app. Both install `/usr/lib/ladspa/libdeep_filter_ladspa.so` and conflict with other
-  packages providing `libdeep_filter_ladspa`. `packaging/aur/update-bin.sh <tag>` updates the -bin
+  latency model), plus `deepfilter-tray-git` for the tray app. The two plugin packages install
+  `/usr/lib/ladspa/libdeep_filter_ladspa.so` and conflict with other packages providing
+  `libdeep_filter_ladspa`. `packaging/aur/update-bin.sh <tag>` updates the -bin
   package to a new release.
 - Release builds use `codegen-units = 1`.
 - The GitHub workflow `.github/workflows/ladspa-release.yml` builds portable plugins for x86_64,

@@ -84,6 +84,10 @@ int main(int argc, char **argv)
                                 QStringLiteral("Write the current values (after --set/--preset/--from-config) of every running instance into "
                                                "its filter-chain configuration file (a backup is kept), then exit."));
     QCommandLineOption dryOpt(QStringLiteral("dry-run"), QStringLiteral("With --write-config: only show the file and the changes."));
+    QCommandLineOption shotOpt(QStringLiteral("screenshot"),
+                               QStringLiteral("Render the window (only the window, no desktop) to a PNG file, then exit."),
+                               QStringLiteral("file"));
+    parser.addOption(shotOpt);
     parser.addOption(presetsOpt);
     parser.addOption(writeOpt);
     parser.addOption(dryOpt);
@@ -270,5 +274,14 @@ int main(int argc, char **argv)
     updateStatus();
 
     pw.start();
+    if (parser.isSet(shotOpt)) {
+        const QString file = parser.value(shotOpt);
+        QTimer::singleShot(1000, &app, [&window, &app, file] {
+            window.show();
+            QTimer::singleShot(500, &app, [&window, &app, file] {
+                app.exit(window.grab().save(file, "PNG") ? 0 : 1);
+            });
+        });
+    }
     return app.exec();
 }

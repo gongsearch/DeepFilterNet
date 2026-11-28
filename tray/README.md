@@ -1,5 +1,7 @@
 # DeepFilter Tray
 
+![DeepFilter Tray](screenshots/deepfilter-tray.png)
+
 A small KDE Plasma system tray app to live-tune the DeepFilter LADSPA plugin while it runs in a
 PipeWire filter chain (for example the virtual noise-free microphone from
 [`deepfilter-mono-source.conf`](../ladspa/filter-chain-configs/deepfilter-mono-source.conf)).
@@ -43,6 +45,7 @@ deepfilter-tray --presets                                # saved presets
 deepfilter-tray --preset "Calls"                         # apply a preset
 deepfilter-tray --preset "Calls" --write-config --dry-run  # show what would be written
 deepfilter-tray --write-config                           # write the live values to the config file
+deepfilter-tray --screenshot window.png                  # render the window (only the window) to a PNG
 ```
 
 EasyEffects hosts the plugin itself, not as a PipeWire filter chain; use its own controls there.
