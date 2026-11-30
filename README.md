@@ -1,19 +1,54 @@
-# DeepFilterNet
-A Low Complexity Speech Enhancement Framework for Full-Band Audio (48kHz) using on Deep Filtering.
+# DeepFilterNet – real-time noise suppression for PipeWire
 
-![deepfilternet3](https://user-images.githubusercontent.com/16517898/225623209-a54fea75-ca00-404c-a394-c91d2d1146d2.svg)
+**Real-time speech enhancement (noise suppression) for the microphone on Linux: a real-time safe LADSPA plugin for
+PipeWire filter chains with the DeepFilterNet3 models, a KDE Plasma tray app to tune it live, prebuilt plugins and
+Arch Linux packages.**
 
-For PipeWire integration as a virtual noise suppression microphone look [here](ladspa/README.md).
+> This repository is a fork of [Rikorose/DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) and based on the
+> work of **Hendrik Schröter** and the DeepFilterNet authors (models, framework, libDF, the original LADSPA plugin).
+> Like the original, all code and model weights are dual-licensed under the **MIT** or **Apache 2.0** license, see
+> [License](#license). Upstream changes are merged regularly; the models, the Python framework and the training code
+> are unchanged. Prebuilt plugins are on the [releases page](https://github.com/gongsearch/DeepFilterNet/releases)
+> (tags `ladspa-v*`).
 
-## About this fork
+## What this repository contains
 
-This is [gongsearch/DeepFilterNet](https://github.com/gongsearch/DeepFilterNet), a fork of
-[Rikorose/DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) that focuses on the real-time
-LADSPA plugin for PipeWire. Upstream changes are merged regularly. The models, the Python framework
-and the training code are unchanged. Prebuilt plugins are on the
-[releases page](https://github.com/gongsearch/DeepFilterNet/releases) (tags `ladspa-v*`).
+| Directory | Purpose |
+|---|---|
+| [`ladspa/`](ladspa/README.md) | the LADSPA plugin for PipeWire (virtual noise-suppressed microphone) – real-time safe in this fork |
+| [`tray/`](tray/README.md) | **DeepFilter Tray** (new in this fork): KDE Plasma tray app to tune the running plugin live |
+| `libDF/` | the Rust DSP and inference library (allocation-free processing in this fork) |
+| `packaging/aur/` | Arch Linux packages: `deepfilternet-ladspa-bin`, `deepfilternet-ladspa-git`, `deepfilter-tray-git` |
+| `compile.sh` | builds and installs the plugin for the local CPU |
+| `models/` | the DeepFilterNet models (unchanged) |
+| `DeepFilterNet/`, `pyDF/`, `pyDF-data/` | the Python framework and training code (unchanged) |
 
-### DeepFilter Tray
+## Features of this fork
+
+**LADSPA plugin**
+* Real-time safe: the audio thread does not allocate, block, log or spin, not even when controls change.
+* Processing on its own worker thread with real-time priority (`SCHED_FIFO`, else RTKit over D-Bus).
+* Robust: clean unload and suspend/resume, the model loaded once, audio passed through instead of a crash on an
+  unsupported sample rate or a worker failure, `panic = "unwind"` so a panic cannot abort PipeWire.
+* Predictable latency (configurable output reserve), underrun/overload reports, live metrics over D-Bus (levels, SNR
+  estimate, processing stage, CPU time).
+* Only the chosen model is embedded: normal DeepFilterNet3 or the low latency model.
+
+**libDF**
+* No per-frame allocations, reused FFT buffers, a simpler post filter.
+* Digital silence (muted microphone): the network is skipped after 5 silent frames, and long silence can no longer
+  turn the output into NaN (upstream issue #713).
+
+**Tools, packaging, build**
+* DeepFilter Tray: live sliders, bypass, metrics, presets, writing the values back into the filter-chain
+  configuration, command line.
+* Prebuilt plugins for x86_64, aarch64 and armv7 (GitHub workflow), Arch Linux packages, `compile.sh` for the local
+  CPU.
+* Current dependencies (tract 0.23, ndarray 0.17, pyo3 0.30, zbus 6, …), lockfile updated for security advisories.
+
+For PipeWire integration as a virtual noise suppression microphone see [ladspa/README.md](ladspa/README.md).
+
+### DeepFilter Tray (`tray/`)
 
 ![DeepFilter Tray](tray/screenshots/deepfilter-tray.png)
 
@@ -35,7 +70,7 @@ It talks to PipeWire directly (no D-Bus build of the plugin needed) and finds ev
 chain with the plugin. Build it from [`tray/`](tray/README.md) (Qt 6, KDE Frameworks 6,
 libpipewire) or install `deepfilter-tray-git` from `packaging/aur/`.
 
-### Differences from upstream
+### Changes compared to upstream in detail
 
 **LADSPA plugin (`ladspa/`)**
 
@@ -98,6 +133,12 @@ libpipewire) or install `deepfilter-tray-git` from `packaging/aur/`.
   aarch64 and armv7 with both models. It publishes them as a release when a `ladspa-v*` tag is
   pushed. The upstream workflows are disabled in this fork.
 - `CLAUDE.md` with build and test commands for working on the code.
+
+## Upstream DeepFilterNet
+
+A Low Complexity Speech Enhancement Framework for Full-Band Audio (48kHz) using on Deep Filtering.
+
+![deepfilternet3](https://user-images.githubusercontent.com/16517898/225623209-a54fea75-ca00-404c-a394-c91d2d1146d2.svg)
 
 ### Demo
 
